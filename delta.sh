@@ -19,6 +19,9 @@ SMOKE_MEM="${SMOKE_MEM:-}"                  # RAM size, empty = per-arch default
 EXPECT_MARKER="${EXPECT_MARKER:-Milestone M5 OK ($SMOKE_CPUS CPUs)}"
 HOST_TEST_PKGS="${HOST_TEST_PKGS:-hal-core board-pc sched-core ipc-core swap-core elf-core delta-abi netstack libdelta-ui libneutron libaml libmedia libvector libgma libgl libvulkan libtouch libunpack vfs-core netdrive libcrypto guardian-core compat-arm64}"
 
+# Firmware for the memory card of ARM boards, see tools/raspi-firmware.sh.
+RASPI_FIRMWARE="${RASPI_FIRMWARE:-target/raspi-firmware}"
+
 TARGET_X86="targets/i686-unknown-none.json"
 TARGET_X64="x86_64-unknown-none"
 TARGET_ARM="aarch64-unknown-none"
@@ -397,6 +400,31 @@ system_package() {
   echo "target/boot/$name.hspkg=$6/$name.hspkg"
 }
 
+system_version() {
+  grep -m1 '^version' Cargo.toml | cut -d'"' -f2
+}
+
+# The packages for updates, with everything below /system. $1: architecture, $2: version, $3: folder.
+system_packages() {
+  # Versions before 0.7.139 know only the first package and refuse it if it has files for other folders.
+  system_package "$1" "$2" system "System tray daemons and tools" '^/system/(tray|bin|etc)/' "$3"
+  system_package "$1" "$2" apps "Programs of the system" '^/system/(apps|config|Library)/' "$3"
+  # Versions before 0.7.157 do not know this one, and refuse packages with more than 64 files.
+  system_package "$1" "$2" share "Fonts, settings and licenses" '^/system/share/' "$3"
+}
+
+# Writes target/boot/sums for updates of installed systems: SHA-256 digests of files in target/boot.
+make_sums() {
+  (cd target/boot && shasum -a 256 "$@" >sums)
+  # Update installs only what is signed. Without a private key (as on GitHub), tools/sign-release.sh
+  # signs the list later.
+  if python3 tools/sign.py find > /dev/null; then
+    python3 tools/sign.py sums target/boot/sums
+  else
+    info "No key to sign the update with (tools/sign.py)" >&2
+  fi
+}
+
 # Creates a USB stick image with both architectures. Needs GRUB files from `tools/make_grub.sh`.
 # Puts the kernels and the live disks of both architectures into `target/boot` and prints them as
 # `<file>=<path>`, with paths below `$1`.
@@ -404,7 +432,7 @@ boot_files() {
   local folder="$1" objcopy arch kernel ver
   objcopy="$(find_objcopy)"
   mkdir -p target/boot
-  ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+  ver="$(system_version)"
   printf '%s\n' "$ver" >target/boot/version
   cp tools/grub.cfg target/boot/grub.cfg
   for arch in x86 x86_64; do
@@ -416,27 +444,10 @@ boot_files() {
     gzip -9nf "target/boot/live-$arch.img"
     echo "target/boot/kernel-$arch.elf=$folder/kernel-$arch.elf"
     echo "target/boot/live-$arch.img.gz=$folder/live-$arch.img.gz"
-    # For updates: everything below /system. Versions before 0.7.139 know only the first package and
-    # refuse it if it has files for other folders.
-    system_package "$arch" "$ver" system "System tray daemons and tools" '^/system/(tray|bin|etc)/' "$folder"
-    system_package "$arch" "$ver" apps "Programs of the system" '^/system/(apps|config|Library)/' "$folder"
-    # Versions before 0.7.157 do not know this one, and refuse packages with more than 64 files.
-    system_package "$arch" "$ver" share "Fonts, settings and licenses" '^/system/share/' "$folder"
+    system_packages "$arch" "$ver" "$folder"
   done
-  # For updates of installed systems: the version and SHA-256 digests of the files.
-  (
-    cd target/boot
-    local sum_files=(version kernel-x86.elf kernel-x86_64.elf grub.cfg)
-    sum_files+=(system-x86.hspkg system-x86_64.hspkg apps-x86.hspkg apps-x86_64.hspkg share-x86.hspkg share-x86_64.hspkg)
-    shasum -a 256 "${sum_files[@]}" >sums
-  )
-  # Update installs only what is signed. Without a private key (as on GitHub), tools/sign-release.sh
-  # signs the list later.
-  if python3 tools/sign.py find > /dev/null; then
-    python3 tools/sign.py sums target/boot/sums
-  else
-    info "No key to sign the update with (tools/sign.py)" >&2
-  fi
+  make_sums version kernel-x86.elf kernel-x86_64.elf grub.cfg \
+    {system,apps,share}-{x86,x86_64}.hspkg
   echo "target/boot/version=$folder/version"
   echo "target/boot/sums=$folder/sums"
   # Shows the entry for the automatic tests in the boot menu.
@@ -452,14 +463,25 @@ boot_files() {
 # the folder, for example `python3 -m http.server -d target/update 8000`; the Update program reads
 # its address from `/user/config/update-url` (such as `http://<computer>:8000`).
 cmd_update_folder() {
-  PROFILE=release ARCH=all cmd_build
-  port_files x86 > /dev/null && port_files x86_64 > /dev/null
-  boot_files /boot/hollow-star > /dev/null
+  local files=(version sums)
+  if [ "$(selected_arches)" = "aarch64" ]; then
+    PROFILE=release build_arm
+    port_files aarch64 > /dev/null
+    mkdir -p target/boot
+    system_version >target/boot/version
+    cp target/kernel8.img target/boot/kernel-aarch64.img
+    system_packages aarch64 "$(system_version)" /boot/hollow-star > /dev/null
+    files+=(kernel-aarch64.img {system,apps,share}-aarch64.hspkg)
+    make_sums version "${files[@]:2}"
+  else
+    PROFILE=release ARCH=all cmd_build
+    port_files x86 > /dev/null && port_files x86_64 > /dev/null
+    boot_files /boot/hollow-star > /dev/null
+    files+=(grub.cfg kernel-x86.elf kernel-x86_64.elf {system,apps,share}-{x86,x86_64}.hspkg)
+  fi
   rm -rf target/update
   mkdir -p target/update
-  cp target/boot/version target/boot/sums target/boot/grub.cfg target/boot/kernel-x86.elf \
-    target/boot/kernel-x86_64.elf target/update/
-  cp target/boot/{system,apps,share}-{x86,x86_64}.hspkg target/update/
+  (cd target/boot && cp "${files[@]}" ../update/)
   (cd target/update && grep -v '^signature=' sums | shasum -a 256 -c >/dev/null) || { err "The sums do not match"; exit 1; }
   ok "Update $(cat target/update/version) in target/update"
 }
@@ -493,6 +515,41 @@ cmd_usb() {
     --usb "$grub" "$image" tools/grub.cfg=/boot/hollow-star/grub.cfg "${files[@]}"
   rm -rf target/boot
   ok "Built $image. Write it to a USB stick with: python3 tools/flash_usb.py"
+}
+
+# Makes the memory card for ARM boards, after build_arm. The first start puts /user on the rest of the
+# card. $1: image, the rest: more files.
+make_card() {
+  local image="$1"
+  shift
+  mkdir -p target/boot
+  system_version >target/boot/version
+  # Marks a system on a disk of its own, which has updates and a swap file, and a card.
+  echo "Hollow Star OS is installed here." >target/boot/installed
+  echo "The first start makes /user on the rest of this card." >target/boot/card
+  TESTS="" EXTRA_FILES="tools/raspi-config.txt=/boot/config.txt target/kernel8.img=/boot/kernel8.img \
+    target/boot/version=/boot/hollow-star/version target/boot/installed=/boot/hollow-star/installed \
+    target/boot/card=/boot/hollow-star/card $* ${EXTRA_FILES:-}" make_disk aarch64 "$image" --card
+}
+
+cmd_card() {
+  local image="target/hollow-star-os-raspi.img" file firmware=()
+  for file in bootcode.bin start.elf fixup.dat; do
+    if [ ! -f "$RASPI_FIRMWARE/$file" ]; then
+      err "$RASPI_FIRMWARE/$file is missing. tools/raspi-firmware.sh downloads the firmware of the board."
+      exit 1
+    fi
+    firmware+=("$RASPI_FIRMWARE/$file=/boot/$file")
+  done
+  if [ -f "$RASPI_FIRMWARE/LICENCE.broadcom" ]; then
+    firmware+=("$RASPI_FIRMWARE/LICENCE.broadcom=/boot/LICENCE.broadcom")
+  else
+    info "Do not pass this image on: LICENCE.broadcom of the firmware is missing"
+  fi
+  PROFILE=release build_arm
+  make_card "$image" "${firmware[@]}"
+  gzip -9kf "$image"
+  ok "Built $image and $image.gz. Write it to a card with: python3 tools/flash_usb.py --card"
 }
 
 # Creates a CD or DVD image with both architectures, for PCs with a BIOS or UEFI.
@@ -544,7 +601,8 @@ smoke_one() {
       ;;
     aarch64)
       qemu_bin="qemu-system-aarch64"
-      kernel_img="target/kernel8.img"
+      # QEMU has no firmware that would take it from the card.
+      kernel_img="target/smoke-kernel8.img"
       ;;
     *)
       qemu_bin="qemu-system-x86_64"
@@ -772,10 +830,15 @@ smoke_arm() {
   build_arm
   tools/arm64_test.py target/arm64-test.elf
   start_web
-  EXTRA_FILES="target/arm64-test.elf=/system/apps/Arm64.hsapp/exec" \
-    make_disk aarch64 target/smoke-aarch64.img
+  make_card target/smoke-aarch64.img target/arm64-test.elf=/system/apps/Arm64.hsapp/exec
+  cargo run --quiet --offline --package vfs-core --example mkdisk \
+    --target "$(rustc -vV | awk '/^host:/ {print $2}')" -- \
+    --get target/smoke-aarch64.img /boot/kernel8.img >target/smoke-kernel8.img
+  cmp target/smoke-kernel8.img target/kernel8.img
+  # A card is larger than the image. QEMU takes only sizes that are powers of two.
+  dd if=/dev/zero of=target/smoke-aarch64.img bs=1048576 count=0 seek=1024 2>/dev/null
   make_disk aarch64 target/smoke-stick.img --live
-  smoke_one aarch64 card "Exit code 0;ARM64 OK;Read back: second line;POSIX OK;GUARDIAN OK;Developer mode: off;\[init]   Isolation, IPC, shared memory and cleanup OK;Reply from 10.0.2.2;wget: 39 bytes;wget: 20000000 bytes;Fetched over TCP from the smoke server;NET OK;GNU bash, version 5;built by delta-cc;saved on a card;SDL OK;GLES2 OK;OPENCL OK;C++ OK;  pid parent" \
+  smoke_one aarch64 card "\[files]  New card: made /user;Exit code 0;ARM64 OK;Read back: second line;POSIX OK;GUARDIAN OK;Developer mode: off;\[init]   Isolation, IPC, shared memory and cleanup OK;Reply from 10.0.2.2;wget: 39 bytes;wget: 20000000 bytes;Fetched over TCP from the smoke server;NET OK;GNU bash, version 5;built by delta-cc;saved on a card;SDL OK;GLES2 OK;OPENCL OK;C++ OK;  pid parent" \
     "write /user/smoke.txt saved on a card" "run /system/apps/Hello.hsapp" "run /system/apps/Arm64.hsapp" \
     "run /system/apps/HelloC.hsapp" "run /system/apps/PosixTest.hsapp one two" \
     "sudo echo GUARDIAN OK" "run /system/bin/guard" \
@@ -786,7 +849,7 @@ smoke_arm() {
     "run /system/apps/Compute.hsapp --selftest" "run /system/apps/CxxTest.hsapp" "ps"
   # The card keeps the file when the board starts again.
   smoke_one aarch64 card "saved on a card" "cat /user/smoke.txt"
-  rm -f target/smoke-aarch64.img target/smoke-stick.img
+  rm -f target/smoke-aarch64.img target/smoke-kernel8.img target/smoke-stick.img
 }
 
 cmd_smoke() {
@@ -925,6 +988,11 @@ cmd_ci() {
   cmd_check
   cmd_unit
   cmd_smoke
+  if [ "$(selected_arches)" = "aarch64" ]; then
+    # The boards have four cores.
+    ok "Full CI suite passed for aarch64!"
+    return
+  fi
   # Many target PCs have one CPU, where a busy thread can starve everything below it.
   SMOKE_CPUS=1 EXPECT_MARKER="" "$0" smoke
   ok "Full dual-arch CI suite passed!"
@@ -944,6 +1012,7 @@ case "${1:-}" in
   run)   cmd_run ;;
   gdb)   cmd_gdb ;;
   usb)   cmd_usb ;;
+  card)  cmd_card ;;
   update-folder) cmd_update_folder ;;
   iso)   cmd_iso ;;
   netboot) cmd_netboot ;;
@@ -954,7 +1023,7 @@ case "${1:-}" in
   ci)    cmd_ci ;;
   clean) cmd_clean ;;
   *)
-    echo "Usage: ./delta.sh {build|check|unit|smoke|run|put|mount|pack|usb|update-folder|iso|netboot|ipxe|gdb|ci|clean}"
+    echo "Usage: ./delta.sh {build|check|unit|smoke|run|put|mount|pack|usb|card|update-folder|iso|netboot|ipxe|gdb|ci|clean}"
     echo ""
     echo "Optional environment variables:"
     echo "  ARCH=all|x86|x86_64|aarch64  Target architecture (default: all, both PCs)"
@@ -967,6 +1036,7 @@ case "${1:-}" in
     echo "  TESTS=1                 Puts test programs on the desktop (with run, usb and netboot)"
     echo "  MUSIC=<folder>          Copies its .mp3, .m4a and .wav files (what the Player plays) into music/ on the USB stick (usb)"
     echo "  PORTS=\"<names>\"         Puts more ports (ports/<name>) on the disks; Bash and BusyBox are always in /system/bin"
+    echo "  RASPI_FIRMWARE=<folder> Firmware for the card of ARM boards (default: target/raspi-firmware)"
     echo "  DECK=1                  Puts ARM64 programs of ../hollow-star-os-deck on test disks"
     echo "  NETBOOT_ADDRESS=...     Address of the computer that runs tools/netboot.py"
     echo "  SMOKE_MEM=2048M         RAM in the smoke test"

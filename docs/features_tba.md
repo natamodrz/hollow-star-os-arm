@@ -417,7 +417,7 @@ Netbooki (GMA 950 i 3150) nie znają Vulkana, więc dotyczy to zwykłych kompute
 
 **Stan:** 🟡 W toku (prośba użytkownika z 26 grudnia 2026). hsOS-arm to ten sam system co na PC, zbudowany dla ARM64, a nie kopia źródeł. Ma zastąpić Hollow Star OS Deck, a później być podstawą dla hsOS-mobile.
 
-- **Trzecia architektura:** `kernel/src/arch/aarch64` obok `x86` i `x86_64`, płytka w `hal/board-raspi3b`, budowanie przez `ARCH=aarch64 ./delta.sh …`. `ARCH=all` to nadal tylko `x86` i `x86_64`, dopóki etap 6 nie jest gotowy.
+- **Trzecia architektura:** `kernel/src/arch/aarch64` obok `x86` i `x86_64`, płytka w `hal/board-raspi3b`, budowanie przez `ARCH=aarch64 ./delta.sh …`. `ARCH=all` to nadal tylko `x86` i `x86_64`.
 - **Co skąd:** część sprzętowa (start, MMU, wyjątki, timer, rdzenie, sterowniki płytki) z Decka, cała reszta stąd. Zmiana w systemie działa więc od razu na obu rodzajach komputerów.
 - **Bez `lin-compat`** (tylko `x86_64`), `board-pc` i sterowników PC. `compat-arm64` też nie jest tu potrzebny do uruchamiania programów: ARM64 działa wprost na procesorze.
 
@@ -428,10 +428,10 @@ Netbooki (GMA 950 i 3150) nie znają Vulkana, więc dotyczy to zwykłych kompute
 | **3** | Dysk: karta SD (EMMC), DeltaFS, `star>`; od razu też biblioteka C, Bash, BusyBox i htop | Plik zapisany w `star>` jest po restarcie; `./delta.sh smoke` do powłoki | ✅ QEMU |
 | **4** | Ekran (framebuffer z VideoCore), klawiatura i mysz USB (DWC2), pulpit | Zrzut ekranu z QEMU: okna, Dock, wpisany tekst | ✅ QEMU |
 | **5** | Dźwięk (gniazdo słuchawek), sieć USB, C++ i pozostałe porty (SDL, X11, Neverball) | `cxx-test`, `SdlTest` i pobranie pliku przez `wget` | ✅ QEMU, dźwięk i układ sieciowy płytki czekają na test |
-| **6** | Test w `./delta.sh ci`, obraz karty SD, aktualizacje | `ARCH=aarch64 ./delta.sh ci`; obraz startuje w QEMU, potem na płytce | ⬜ |
+| **6** | Test w `./delta.sh ci`, obraz karty SD, aktualizacje | `ARCH=aarch64 ./delta.sh ci`; obraz startuje w QEMU, potem na płytce | ✅ QEMU, start na płytce czeka na test |
 | **7** | Pożegnanie Decka | Lista tego, co jest tylko w Decku, i zgoda użytkownika na każdą rzecz osobno | ⬜ |
 
-**Etapy 1–3 (26 grudnia 2026):** działają w QEMU i sprawdza je `ARCH=aarch64 ./delta.sh smoke`: start na 4 rdzeniach, kontrole `init`, programy w Ruście i C (`PosixTest` w całości: `fork`, sygnały, potoki, wątki, zmienny przecinek), Bash, Guardian i plik na karcie, który jest po ponownym starcie. Opis budowy jest w [architecture.md](architecture.md). Obrazu, który startuje na prawdziwej płytce, jeszcze nie ma (etap 6): potrzebuje partycji FAT32 z firmware Raspberry Pi.
+**Etapy 1–3 (26 grudnia 2026):** działają w QEMU i sprawdza je `ARCH=aarch64 ./delta.sh smoke`: start na 4 rdzeniach, kontrole `init`, programy w Ruście i C (`PosixTest` w całości: `fork`, sygnały, potoki, wątki, zmienny przecinek), Bash, Guardian i plik na karcie, który jest po ponownym starcie. Opis budowy jest w [architecture.md](architecture.md).
 
 **Etap 4 (26 grudnia 2026):** pulpit działa w QEMU w 1280x720: „1st Setup”, Dock, okna, Terminal z Bashem, Files i Settings. Klawiatura, mysz, tablet i pendrive (`/usb1`) działają przez nowy sterownik DWC2 w `drv-usb`. `Hello` z Decka uruchamia się wprost na procesorze. Po awarii jądra komunikat jest na ekranie. Płytka nie ma baterii, więc czas ustawia dopiero NTP. Bez niego pulpit nie pokazuje godziny.
 
@@ -439,10 +439,17 @@ Netbooki (GMA 950 i 3150) nie znają Vulkana, więc dotyczy to zwykłych kompute
 - **Sieć:** wszystkie karty płytki są na USB. `drv-usb` obsługuje standard CDC-ECM (sprawdzony w QEMU: DHCP, ping, `wget` 20 MB, `NetTest`) i układ LAN9514 z Raspberry Pi 3B (napisany według sterownika FreeBSD, QEMU go nie ma). Stos TCP/IP, zapora i narzędzia są te same co na PC.
 - **Dźwięk:** gniazdo słuchawek Raspberry Pi 3 (PWM i DMA). QEMU nie ma tego gniazda, więc sprawdzone są tylko przeliczanie próbek i lista DMA. Zero 2 W nie ma gniazda.
 - **Porty:** C++ (`CxxTest`), SDL 2, OpenGL ES 2, OpenCL, Wayland, Havoc, X11 z programami i Neverball budują się dla ARM64, a testy z PC przechodzą.
-- **Brakuje:** dźwięku przez HDMI i USB, sieci Raspberry Pi 3B+ (LAN7515), Wi-Fi i Bluetooth.
+- **Brakuje:** dźwięku przez HDMI i USB, sieci Raspberry Pi 3B+ (LAN7515), Wi-Fi i Bluetooth, a także sterownika generatora liczb losowych płytki (klucze powstają z pomiarów czasu).
+
+**Etap 6 (26 grudnia 2026):**
+- **Obraz karty:** `ARCH=aarch64 ./delta.sh card` robi `target/hollow-star-os-raspi.img` (i `.gz`) z partycją startową i `/system`. `/user` powstaje przy pierwszym starcie na całej reszcie karty. Jak go nagrać: [guides/raspberry-pi.md](guides/raspberry-pi.md).
+- **Firmware płytki** nie jest w repozytorium. `tools/raspi-firmware.sh` pobiera jedną sprawdzoną wersję razem z licencją, bez której nie wolno rozdawać obrazu.
+- **Aktualizacje:** Update podmienia `/boot/kernel8.img` i programy, a stare jądro zostaje jako `kernel8.old.img`. Wydania są osobno, w `hollow-star-os-arm`, i też muszą być podpisane.
+- **Testy:** `ARCH=aarch64 ./delta.sh ci` przechodzi. Test w QEMU startuje z kopii karty, z jądrem wyjętym z jej partycji FAT32.
+- **Poprawka przy okazji:** pliki o krótkich nazwach miały w FAT32 nazwę zastępczą (`BOOTCO~1.BIN`), a układ startowy Raspberry Pi szuka `BOOTCODE.BIN`. Teraz krótka nazwa jest dokładna.
 
 Po każdym etapie `./delta.sh check`, `unit` i `smoke` muszą przechodzić także na `x86` i `x86_64`.
 
-- **Do sprawdzenia na płytce:** QEMU nie pokaże błędów pamięci podręcznej (kod programu wczytany do pamięci, bufory DMA) ani prawdziwego czasu startu rdzeni. Klawiatury za szybkim hubem Raspberry Pi 3 używają tłumaczenia (split), którego QEMU nie ma. Nie ma tam też układu sieciowego płytki ani gniazda słuchawek. Etapy sprawdzone tylko w QEMU mają to w stanie.
+- **Do sprawdzenia na płytce:** QEMU nie uruchamia firmware, więc sam start z karty i `config.txt` są niesprawdzone. Nie pokaże też błędów pamięci podręcznej (kod programu wczytany do pamięci, bufory DMA) ani prawdziwego czasu startu rdzeni. Klawiatury za szybkim hubem Raspberry Pi 3 używają tłumaczenia (split), którego QEMU nie ma. Nie ma tam też układu sieciowego płytki ani gniazda słuchawek. Etapy sprawdzone tylko w QEMU mają to w stanie.
 - **Programy z Decka:** te same `delta-abi` i `svc #0`, więc `.hsapp` z Decka powinny działać bez tłumaczenia. `Hello` sprawdzony w etapie 4.
 - **Gotowe, gdy:** Raspberry Pi 3 lub Zero 2 W startuje z karty SD do pulpitu z oknami, dźwiękiem i siecią, a Deck nie jest już do niczego potrzebny.

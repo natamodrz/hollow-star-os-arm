@@ -67,6 +67,14 @@ fn serve() -> Result<()> {
             *slot = Some(Cached::new(disk, cache_memory()?));
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(card) = &mut disks[0] {
+        match vfs_core::install::finish_card(card) {
+            Ok(false) => {}
+            Ok(true) => libdelta::println!("[files]  New card: made /user"),
+            Err(error) => libdelta::println!("[files]  No /user on this card: {error:?}"),
+        }
+    }
     let mut files = Vfs::mount(disks);
     let main = match files.disk_of("user") {
         None => files.disk_of("system"),

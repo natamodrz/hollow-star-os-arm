@@ -13,6 +13,8 @@ use crate::{FileSystem, PARTITION_DELTAFS, PARTITION_FAT32};
 const MIB: u64 = 2048;
 /// Partitions start on whole MiB, which also suits 4 KiB sectors.
 const ALIGN: u64 = MIB;
+/// Memory cards erase 4 MiB at once.
+const CARD_ALIGN: u64 = 4 * MIB;
 const GRUB_AREA: u64 = MIB;
 const BOOT_SIZE: u64 = 64 * MIB;
 const SYSTEM_SIZE: u64 = 64 * MIB;
@@ -253,13 +255,7 @@ pub fn install(disk: &mut dyn Disk, plan: &Plan, grub: &Grub<'_>) -> Result<[u8;
         (plan.user, PARTITION_DELTAFS),
     ];
     for (&slot, ((start, sectors), kind)) in plan.slots.iter().zip(parts) {
-        let entry = &mut first[446 + slot * 16..][..16];
-        // Some BIOSes start only disks with an active partition.
-        entry[0] = if kind == PARTITION_FAT32 { 0x80 } else { 0 };
-        // No cylinder numbers: the disk is addressed by sector.
-        put(entry, 1, [0xFE, 0xFF, 0xFF, kind, 0xFE, 0xFF, 0xFF]);
-        put(entry, 8, (start as u32).to_le_bytes());
-        put(entry, 12, (sectors as u32).to_le_bytes());
+        put_entry(&mut first, slot, kind, start, sectors);
     }
     // The other systems are no longer active: GRUB starts them.
     for kept in plan.keep.iter().flatten() {
@@ -296,6 +292,60 @@ pub fn install(disk: &mut dyn Disk, plan: &Plan, grub: &Grub<'_>) -> Result<[u8;
     disk.write(0, &first)?;
     disk.flush()?;
     Ok(old)
+}
+
+/// Writes a line of the partition table.
+fn put_entry(table: &mut [u8; SECTOR], slot: usize, kind: u8, start: u64, sectors: u64) {
+    let entry = &mut table[446 + slot * 16..][..16];
+    // Some BIOSes start only disks with an active partition.
+    entry[0] = if kind == PARTITION_FAT32 { 0x80 } else { 0 };
+    // No cylinder numbers: the disk is addressed by sector.
+    put(entry, 1, [0xFE, 0xFF, 0xFF, kind, 0xFE, 0xFF, 0xFF]);
+    put(entry, 8, (start as u32).to_le_bytes());
+    put(entry, 12, (sectors as u32).to_le_bytes());
+}
+
+/// This file in `/boot` marks a memory card for ARM boards.
+pub const CARD: &str = "hollow-star/card";
+
+/// The first start from a memory card: puts `/user` on the rest of it. The image has none, because
+/// nobody knew the size of the card. Returns whether there was something to do.
+pub fn finish_card(disk: &mut dyn Disk) -> Result<bool> {
+    let found = survey(disk)?;
+    let [Some(boot), Some(system), None, None] = found.used else {
+        return Ok(false);
+    };
+    if (boot.kind, system.kind) != (PARTITION_FAT32, PARTITION_DELTAFS) {
+        return Ok(false);
+    }
+    let mut partition = Partition {
+        disk: &mut *disk,
+        start: boot.start,
+        sectors: boot.sectors,
+    };
+    let mark = Fat32::mount(&mut partition).and_then(|mut fs| fs.stat(&mut partition, CARD));
+    if mark.is_err() {
+        return Ok(false);
+    }
+    let start = (system.start + system.sectors).next_multiple_of(CARD_ALIGN);
+    let end = found.sectors.min(MBR_END);
+    let sectors = end.saturating_sub(start) / CARD_ALIGN * CARD_ALIGN;
+    if sectors < LEAST_USER {
+        return Err(Error::NoSpace);
+    }
+    let mut partition = Partition {
+        disk: &mut *disk,
+        start,
+        sectors,
+    };
+    DeltaFs::format(&mut partition, ROLE_USER, "USER")?;
+    // If the power fails before this, the next start does all of it again.
+    let mut first = [0; SECTOR];
+    disk.read(0, &mut first)?;
+    put_entry(&mut first, 2, PARTITION_DELTAFS, start, sectors);
+    disk.write(0, &first)?;
+    disk.flush()?;
+    Ok(true)
 }
 
 /// GRUB menu entries that start the other systems (BIOS only).

@@ -22,7 +22,7 @@ pub fn use_pins() {
 }
 
 /// Registers with the functions of ten pins each.
-const FUNCTION_30_TO_39: usize = 0x0C;
+pub const FUNCTION_30_TO_39: usize = 0x0C;
 pub const FUNCTION_40_TO_49: usize = 0x10;
 const FUNCTION_50_TO_59: usize = 0x14;
 

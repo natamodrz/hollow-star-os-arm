@@ -29,7 +29,7 @@ folder="target/signed/$version"
 rm -rf "$folder"
 mkdir -p "$folder"
 gh release download "$tag" --dir "$folder" --pattern version --pattern sums --pattern SHA256SUMS \
-  --pattern grub.cfg --pattern 'kernel-*.elf' --pattern '*.hspkg'
+  --pattern grub.cfg --pattern 'kernel-*.elf' --pattern 'kernel-*.img' --pattern '*.hspkg'
 cd "$folder"
 [ "$(cat version)" = "$version" ] || fail "the file version says $(cat version)"
 grep -v '^signature=' sums > unsigned

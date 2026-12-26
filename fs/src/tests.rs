@@ -236,6 +236,33 @@ fn fat32_ignores_case_and_gives_unique_short_names() {
     assert_eq!(fs.write(&mut disk, "a:b", b""), Err(Error::BadName));
 }
 
+/// The Raspberry Pi starts only from a file whose short name is exactly this one.
+#[test]
+fn fat32_keeps_names_that_are_short() {
+    let mut disk = Ram::new(34);
+    Fat32::format(&mut disk, "boot").unwrap();
+    let mut fs = Fat32::mount(&mut disk).unwrap();
+    let names = [
+        ("bootcode.bin", b"BOOTCODEBIN"),
+        ("fixup.dat", b"FIXUP   DAT"),
+        ("overlays", b"OVERLAYS   "),
+        ("my_file-.c", b"MY_FILE-C  "),
+        // Too long, two extensions, and a sign that is not allowed.
+        ("bootcode2.bin", b"BOOTCO~1BIN"),
+        ("kernel8.old.img", b"KERNEL~1IMG"),
+        ("a b.txt", b"AB~1    TXT"),
+    ];
+    for (name, _) in names {
+        fs.write(&mut disk, name, name.as_bytes()).unwrap();
+    }
+    for (name, short) in names {
+        let is_there =
+            |sector: &[u8; SECTOR]| sector.chunks(32).any(|slot| slot[..11] == short[..]);
+        assert!(disk.data.values().any(is_there), "{name}");
+        assert_eq!(content(&mut fs, &mut disk, name).unwrap(), name.as_bytes());
+    }
+}
+
 #[test]
 fn deltafs_survives_power_failure_at_any_time() {
     let mut disk = Ram::new(2);
@@ -1629,11 +1656,12 @@ fn finds_partitions_of_a_gpt() {
 
 mod install {
     use super::Ram;
+    use crate::deltafs::{DeltaFs, ROLE_SYSTEM};
     use crate::disk::{Disk, Error, Partition, SECTOR, put};
     use crate::fat32::Fat32;
     use crate::install::{
-        Choice, Files, Grub, LEAST_SECTORS, Survey, Table, describe, install, other_systems, plan,
-        survey,
+        CARD, Choice, Files, Grub, LEAST_SECTORS, Survey, Table, describe, finish_card, install,
+        other_systems, plan, survey,
     };
     use crate::{FileSystem, PARTITION_DELTAFS, PARTITION_FAT32, Vfs, partitions};
 
@@ -1819,6 +1847,89 @@ mod install {
         vfs.write("/system/apps.txt", b"apps").unwrap();
         // `/user` takes the rest of the disk, to the last whole MiB.
         assert_eq!(plan.user.0 + plan.user.1, disk.sectors() / 2048 * 2048);
+    }
+
+    fn text(disk: &mut Ram, path: &str) -> String {
+        let mut vfs = Vfs::mount([Some(disk), None, None, None]);
+        let mut data = [0; 64];
+        let len = vfs.read(path, 0, &mut data).unwrap();
+        String::from_utf8(data[..len].to_vec()).unwrap()
+    }
+
+    /// A card as the image leaves it: `/boot` and `/system`, and nothing after them.
+    fn card(mib: u64, marked: bool) -> Ram {
+        let mut disk = Ram::new(mib);
+        let mut table = [0; SECTOR];
+        put(&mut table, 510, [0x55, 0xAA]);
+        let parts = [(PARTITION_FAT32, 4, 64), (PARTITION_DELTAFS, 68, 64)];
+        for (slot, (kind, start, size)) in parts.into_iter().enumerate() {
+            put(&mut table, 446 + slot * 16 + 4, [kind]);
+            put(
+                &mut table,
+                446 + slot * 16 + 8,
+                (start * 2048u32).to_le_bytes(),
+            );
+            put(
+                &mut table,
+                446 + slot * 16 + 12,
+                (size * 2048u32).to_le_bytes(),
+            );
+            let mut partition = Partition {
+                disk: &mut disk,
+                start: u64::from(start) * 2048,
+                sectors: u64::from(size) * 2048,
+            };
+            match kind {
+                PARTITION_FAT32 => Fat32::format(&mut partition, "BOOT").unwrap(),
+                _ => DeltaFs::format(&mut partition, ROLE_SYSTEM, "SYSTEM").unwrap(),
+            }
+        }
+        disk.write(0, &table).unwrap();
+        let mut vfs = Vfs::mount([Some(&mut disk), None, None, None]);
+        vfs.make_dir("/boot/hollow-star").unwrap();
+        if marked {
+            vfs.write(&format!("/boot/{CARD}"), b"").unwrap();
+        }
+        vfs.write("/system/apps.txt", b"apps").unwrap();
+        disk
+    }
+
+    #[test]
+    fn adds_user_to_a_new_card() {
+        // The end of the card is no whole number of parts that it erases at once.
+        let mut disk = card(1023, true);
+        assert_eq!(finish_card(&mut disk), Ok(true));
+        let third = partitions(&mut disk)[2].unwrap();
+        assert_eq!(third, (PARTITION_DELTAFS, 132 * 2048, 888 * 2048));
+        assert_eq!(text(&mut disk, "/system/apps.txt"), "apps");
+        let mut vfs = Vfs::mount([Some(&mut disk), None, None, None]);
+        vfs.write("/user/notes.txt", b"kept").unwrap();
+        // The next start leaves it alone.
+        assert_eq!(finish_card(&mut disk), Ok(false));
+        assert_eq!(text(&mut disk, "/user/notes.txt"), "kept");
+    }
+
+    #[test]
+    fn adds_user_only_to_cards() {
+        assert_eq!(finish_card(&mut card(1024, false)), Ok(false));
+        assert_eq!(finish_card(&mut with_other_system(1024)), Ok(false));
+        assert_eq!(finish_card(&mut Ram::new(1024)), Ok(false));
+        assert_eq!(finish_card(&mut card(140, true)), Err(Error::NoSpace));
+    }
+
+    /// Whenever the power fails, the next start finds the card as it was or finished.
+    #[test]
+    fn adds_user_after_a_power_failure() {
+        for writes in (0..400).step_by(7) {
+            let mut disk = card(256, true);
+            disk.power = Some(writes);
+            let _ = finish_card(&mut disk);
+            disk.power = None;
+            finish_card(&mut disk).unwrap();
+            let mut vfs = Vfs::mount([Some(&mut disk), None, None, None]);
+            vfs.write("/user/notes.txt", b"kept").unwrap();
+            assert_eq!(text(&mut disk, "/system/apps.txt"), "apps");
+        }
     }
 
     #[test]

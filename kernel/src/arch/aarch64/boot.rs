@@ -15,6 +15,29 @@ _start:
     mrs     x0, mpidr_el1
     and     x0, x0, #0xFF
     cbnz    x0, .Lpark
+
+    /* Some firmware loads the image further up than where it runs. The caches are off. The first page
+       has this code. It moves the rest from its new place, because it would overwrite the old one. */
+    adr     x0, _start
+    ldr     x1, =_start
+    cmp     x0, x1
+    b.ls    2f
+    add     x2, x1, #0x1000
+.Lmove:
+    ldp     x3, x4, [x0], #16
+    stp     x3, x4, [x1], #16
+    cmp     x1, x2
+    b.lo    .Lmove
+    dsb     sy
+    ic      iallu
+    dsb     nsh
+    isb
+    ldr     x2, =bss_start_phys
+    cmp     x1, x2
+    b.hs    2f
+    ldr     x3, =.Lmove
+    br      x3
+2:
     bl      to_el1
 
     ldr     x0, =bss_start_phys

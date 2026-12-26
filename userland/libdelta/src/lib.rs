@@ -429,7 +429,7 @@ pub fn entropy(out: &mut [u64]) {
 /// Fills `out` with unpredictable numbers for keys: the time in counts of the processor around
 /// switches to other programs, which never take exactly the same time. Hash them before use, as each
 /// one alone has only a few unpredictable bits.
-// TODO(TBA-26): the board has a generator of random numbers, which a driver could read (stage 5).
+// TODO(TBA-26): the board has a generator of random numbers, which a driver could read.
 #[cfg(target_arch = "aarch64")]
 pub fn entropy(out: &mut [u64]) {
     fn counter() -> u64 {

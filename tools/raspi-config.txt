@@ -1,0 +1,18 @@
+# Settings of the Raspberry Pi firmware for Hollow Star OS. It reads them before the system starts.
+arm_64bit=1
+kernel_address=0x80000
+
+# An update keeps the kernel before it as kernel8.old.img. To go back to it, write that name here.
+kernel=kernel8.img
+
+# Serial console (115200) on pins 8 and 10 of the board.
+enable_uart=1
+init_uart_clock=48000000
+
+# Memory of the graphics processor in MB. The rest is for the system.
+gpu_mem=64
+
+# A picture also without a screen at the start, and up to the edges.
+hdmi_force_hotplug=1
+disable_overscan=1
+disable_splash=1

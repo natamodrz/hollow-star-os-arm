@@ -1,8 +1,11 @@
 //! Creates a disk image on the development computer:
-//! `mkdisk [--add | --live | --usb <GRUB folder> | --install <GRUB folder>] <image>
+//! `mkdisk [--add | --live | --card | --usb <GRUB folder> | --install <GRUB folder>] <image>
 //! [<file>=</system/path>]...`
+//! `mkdisk --get <image> </boot/path>`
 //!
 //! `--add` puts files on a disk that exists.
+//! `--card` makes the memory card for ARM boards, without `/user`: that comes at the first start.
+//! `--get` writes a file of the image to the standard output.
 //! `--install` installs the system in the free space of a disk that exists, like the installer.
 //! `--live` makes a small disk that fits into memory, for a system started from a USB stick.
 //! `--usb` makes the USB stick, which starts on PCs with BIOS or UEFI.
@@ -27,6 +30,10 @@ const LIVE_SYSTEM_MIB: u32 = 24;
 const LIVE_USER_MIB: u32 = 20;
 /// The FAT32 part of a USB stick: at least this many MiB, more when its files need it (music).
 const USB_MIB: u32 = 64;
+/// The parts of a memory card. Updates need room beside the files of the system. Cards erase 4 MiB at once.
+const CARD_START_MIB: u32 = 4;
+const CARD_BOOT_MIB: u32 = 64;
+const CARD_SYSTEM_MIB: u32 = 256;
 
 struct Image {
     file: File,
@@ -63,13 +70,18 @@ fn main() {
     let mut arguments = std::env::args().skip(1).peekable();
     let add = arguments.next_if_eq("--add").is_some();
     let live = arguments.next_if_eq("--live").is_some();
+    let card = arguments.next_if_eq("--card").is_some();
+    let get = arguments.next_if_eq("--get").is_some();
     let usb = arguments.next_if_eq("--usb").is_some();
     let installs = arguments.next_if_eq("--install").is_some();
     let grub = (usb || installs).then(|| arguments.next().expect("GRUB folder"));
-    let path = arguments
-        .next()
-        .expect("usage: mkdisk [--add | --live | --usb <GRUB folder>] <image> [<file>=<path>]...");
+    let path = arguments.next().expect(
+        "usage: mkdisk [--add | --live | --card | --usb <GRUB folder>] <image> [<file>=<path>]...",
+    );
     let arguments: Vec<String> = arguments.collect();
+    if get {
+        return get_file(&path, &arguments[0]);
+    }
     // MiB for the files below a folder, with an eighth more for the tables of the file system.
     let needed = |folder: &str| {
         let files = arguments.iter().filter_map(|a| a.split_once('='));
@@ -96,9 +108,18 @@ fn main() {
         (PARTITION_DELTAFS, 65 * MIB, 64 * MIB),
         (PARTITION_DELTAFS, 129 * MIB, user * MIB),
     ];
-    let partitions: &[Layout] = match (live, usb) {
-        (true, _) => &live_partitions,
-        (_, true) => &usb_partitions,
+    let card_partitions = [
+        (PARTITION_FAT32, CARD_START_MIB * MIB, CARD_BOOT_MIB * MIB),
+        (
+            PARTITION_DELTAFS,
+            (CARD_START_MIB + CARD_BOOT_MIB) * MIB,
+            CARD_SYSTEM_MIB * MIB,
+        ),
+    ];
+    let partitions: &[Layout] = match (live, usb, card) {
+        (true, ..) => &live_partitions,
+        (_, true, _) => &usb_partitions,
+        (.., true) => &card_partitions,
         _ => &disk_partitions,
     };
     let arguments = arguments.into_iter();
@@ -142,7 +163,7 @@ fn main() {
         };
         match kind {
             PARTITION_FAT32 => Fat32::format(&mut partition, "BOOT"),
-            _ if i + 2 == partitions.len() => {
+            _ if card || i + 2 == partitions.len() => {
                 DeltaFs::format(&mut partition, ROLE_SYSTEM, "SYSTEM")
             }
             _ => DeltaFs::format(&mut partition, ROLE_USER, "USER"),
@@ -152,6 +173,17 @@ fn main() {
     image.write(0, &table).expect("the image is writable");
 
     add_files(image, arguments);
+}
+
+fn get_file(image: &str, path: &str) {
+    let file = File::open(image).expect("the image exists");
+    let sectors = file.metadata().expect("the image exists").len() / SECTOR as u64;
+    let mut files = Vfs::mount([Some(Image { file, sectors }), None, None, None]);
+    let size = files.stat(path).expect("the file exists").size as usize;
+    let mut data = vec![0; size];
+    let count = files.read(path, 0, &mut data).expect("it is readable");
+    assert_eq!(count, size);
+    std::io::stdout().write_all(&data).expect("it is written");
 }
 
 fn add_files(image: Image, arguments: impl Iterator<Item = String>) {

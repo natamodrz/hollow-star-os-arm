@@ -2,6 +2,7 @@
 
 use hal_core::SerialConsole;
 
+use crate::card::{FUNCTION_30_TO_39, set_pins};
 use crate::mmio::Registers;
 use crate::{GPIO, UART0, timer};
 
@@ -67,7 +68,8 @@ impl SerialConsole for Pl011 {
     }
 }
 
-/// Connects pins 14 and 15 to the port, without pull resistors.
+/// Connects pins 14 and 15 to the port, without pull resistors, and the chip for Bluetooth (32 and 33),
+/// which usually has it, to nothing.
 fn use_pins() {
     const FUNCTION_10_TO_19: usize = 0x04;
     const PULL: usize = 0x94;
@@ -76,6 +78,7 @@ fn use_pins() {
     const UART: u32 = 0b100;
     const PINS: u32 = 1 << 14 | 1 << 15;
 
+    set_pins(FUNCTION_30_TO_39, 2, 2, 0);
     // SAFETY: the registers of the pins.
     let gpio = unsafe { Registers::new(GPIO) };
     let others = gpio.read(FUNCTION_10_TO_19) & !(0b111 << 12 | 0b111 << 15);

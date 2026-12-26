@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Writes Hollow Star OS to a USB stick (macOS and Linux). Asks before it erases anything.
+"""Writes Hollow Star OS to a USB stick or a memory card (macOS and Linux). Asks before it erases anything.
 
   python3 tools/flash_usb.py                     choose a disk from the list
   python3 tools/flash_usb.py --list              only show the disks
   python3 tools/flash_usb.py --disk /dev/disk4   write to this disk
   python3 tools/flash_usb.py --build             build a new image first
+  python3 tools/flash_usb.py --card              a memory card for a Raspberry Pi 3 or Zero 2 W
 """
 
 import argparse
 import json
+import os
 import platform
 import plistlib
 import re
@@ -19,6 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 IMAGE = REPO / "target" / "hollow-star-os-usb.img"
+CARD_IMAGE = REPO / "target" / "hollow-star-os-raspi.img"
 # Larger disks are more likely backups than USB sticks.
 LARGE_DISK = 130_000_000_000
 SYSTEM_MOUNTS = {"/", "/boot", "/boot/efi", "/home", "/usr", "/var", "[SWAP]"}
@@ -117,9 +120,10 @@ def yes(question):
     return ask(f"{question} [tak/N]: ").lower() in ("tak", "t", "yes", "y")
 
 
-def build():
+def build(card):
     print("Buduję obraz. To może potrwać kilka minut...")
-    subprocess.run([str(REPO / "delta.sh"), "usb"], cwd=REPO, check=True)
+    env = {**os.environ, "ARCH": "aarch64"} if card else None
+    subprocess.run([str(REPO / "delta.sh"), "card" if card else "usb"], cwd=REPO, env=env, check=True)
 
 
 def choose(disks, wanted):
@@ -150,7 +154,7 @@ def confirm(disk):
     return yes("Zapisać na nim Hollow Star OS?")
 
 
-def write(disk, image, macos):
+def write(disk, image, macos, card):
     print("Zapisuję. Komputer może zapytać o hasło administratora...")
     if macos:
         subprocess.run(["diskutil", "unmountDisk", disk.path], check=True)
@@ -166,6 +170,10 @@ def write(disk, image, macos):
         eject = ["sudo", "eject", disk.path]
     subprocess.run(["sync"], check=True)
     ejected = subprocess.run(eject, check=False).returncode == 0
+    if card:
+        print("\nGotowe! " + ("Możesz wyjąć kartę." if ejected else "Wysuń kartę w systemie."))
+        print("Włóż ją do Raspberry Pi i włącz zasilanie. Pierwszy start zajmie resztę karty na pliki.")
+        return
     print("\nGotowe! " + ("Możesz wyjąć pendrive." if ejected else "Wysuń pendrive w systemie."))
     print("Włącz z nim komputer i wybierz pendrive w menu startowym (często F12, F9, F8 lub Esc).")
 
@@ -178,6 +186,7 @@ def main():
     parser.add_argument("--disk", help="disk to erase, for example /dev/disk4 or /dev/sdb")
     parser.add_argument("--image", type=Path, help="image to write instead of the built one")
     parser.add_argument("--build", action="store_true", help="build a new image first")
+    parser.add_argument("--card", action="store_true", help="a memory card for a Raspberry Pi")
     args = parser.parse_args()
 
     macos = platform.system() == "Darwin"
@@ -185,9 +194,9 @@ def main():
         sys.exit("Ten skrypt działa na macOS i Linuksie.")
 
     if not args.list:
-        image = args.image or IMAGE
+        image = args.image or (CARD_IMAGE if args.card else IMAGE)
         if args.build or (not args.image and not image.exists()):
-            build()
+            build(args.card)
         if not image.exists():
             sys.exit(f"Nie ma pliku {image}.")
         print(f"Obraz: {image} ({image.stat().st_size / 2**20:.0f} MiB)")
@@ -208,7 +217,7 @@ def main():
         sys.exit("Ten dysk jest za mały.")
     if not confirm(disk):
         sys.exit("Przerwano. Nic nie zostało zapisane.")
-    write(disk, image, macos)
+    write(disk, image, macos, args.card)
 
 
 if __name__ == "__main__":

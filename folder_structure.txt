@@ -17,7 +17,7 @@ hollow-star-os/
 │   ├── scheduler.md          # BeOS-inspired SMP priority scheduler (1..=120, RT tier, IPC priority inheritance)
 │   ├── MILESTONES.md         # Roadmap & status for M1–M7 and v1.0.0
 │   ├── features_tba.md       # Planned features TBA-0..26, adapted from Deck to PCs (Polish)
-│   └── guides/               # For people and AI agents: apps.md, porting-linux.md, drivers.md
+│   └── guides/               # For people and AI agents: apps.md, porting-linux.md, drivers.md, raspberry-pi.md
 ├── kernel/                   # Delta Kernel (Ring 0: arch/{x86,x86_64} boot/GDT/IDT/MMU/context + arch/fpu.rs x87/SSE fxsave/fxrstor, arch/aarch64 boot/exceptions/MMU/caches, board/{pc,raspi}.rs, PMM, IRQ, threads, SMP, processes, system calls, signals (signal.rs, sched/signal.rs, arch/*/signal.rs), Shm, drivers from disk (extensions.rs), kernel console (console.rs, arch/msr.rs), swap file and lazy memory (swap.rs), code made for other systems (foreign.rs), boot self-test)
 │   ├── elf-core/             # ELF32/ELF64 program parser with host tests
 │   ├── ipc-core/             # Ports, capabilities, calls, services and IRQ lines with host tests
@@ -168,7 +168,9 @@ hollow-star-os/
     ├── delta-cxx             # c++ for Makefiles: C++17/20 with libc++ (-fexceptions -frtti when wanted)
     ├── delta-sysroot.sh      # Builds target/delta-sysroot/<arch> (libc.a, headers, user.ld) for delta-cc
     ├── delta-cxx-sysroot.sh  # Adds libc++.a (libc++, libc++abi, libunwind of LLVM 18) and C++ headers for delta-cxx
-    ├── flash_usb.py          # Writes the system to a USB stick (macOS and Linux)
+    ├── flash_usb.py          # Writes the system to a USB stick or a memory card (macOS and Linux)
+    ├── raspi-firmware.sh     # Downloads the firmware of the Raspberry Pi for ./delta.sh card (not in the repository)
+    ├── raspi-config.txt      # Settings for that firmware: config.txt on the memory card
     ├── roots.py              # Root certificates of the building computer as DER for /system/config/roots.der
     ├── make_grub.sh          # Builds the boot loader files for the USB stick
     ├── make_netboot.sh       # Builds the boot loader files for starting from the network

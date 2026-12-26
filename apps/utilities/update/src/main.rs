@@ -20,6 +20,9 @@
 //! stick could put anything into the system. It has the digest of `version` too, so that nobody can
 //! offer an old system with known faults as a new one.
 //!
+//! On ARM boards the firmware starts `/boot/kernel8.img`, and there is no boot menu: the update has
+//! `kernel-aarch64.img` and no `grub.cfg`, and the previous kernel stays as `/boot/kernel8.old.img`.
+//!
 //! In Hollow Star VM the app starts the kernel from a file of its own. It gets the new one with
 //! `MSG_HOST_KERNEL`, and keeps the old one too.
 
@@ -64,6 +67,8 @@ const INSTALLER_KERNEL: &str = "/system/install/kernel.elf";
 const PACKAGES: [&str; 3] = ["system", "apps", "share"];
 /// Steps of a download.
 const STEPS: usize = 4 + PACKAGES.len();
+/// ARM boards have no GRUB. Their kernel is a bare image, not an ELF file.
+const IS_BOARD: bool = cfg!(target_arch = "aarch64");
 /// How often the progress is drawn.
 const DRAW_MS: u64 = 120;
 
@@ -89,7 +94,7 @@ struct Update {
     offered: Version,
     /// Where the new system is, such as `/usb1/hollow-star`.
     source: Text<32>,
-    /// `x86` or `x86_64`: the kernel that is installed.
+    /// `x86`, `x86_64` or `aarch64`: the kernel that is installed.
     arch: &'static str,
     /// Whether to take test versions from GitHub, and whether the offered one is one.
     tests: bool,
@@ -107,7 +112,9 @@ impl Update {
         self.current = source::current();
         self.is_incomplete = source::is_incomplete();
         let installed = source::is_installed();
-        self.arch = if fs::stat(&path(&[BOOT, "/kernel-x86_64.elf"])).is_ok() {
+        self.arch = if IS_BOARD {
+            "aarch64"
+        } else if fs::stat(&path(&[BOOT, "/kernel-x86_64.elf"])).is_ok() {
             "x86_64"
         } else {
             "x86"
@@ -132,7 +139,11 @@ impl Update {
                 let mut buffer = [0; 64];
                 let len = read_text(&path(&[&folder, "/version"]), &mut buffer).unwrap_or(0);
                 let text = core::str::from_utf8(&buffer[..len]).unwrap_or("");
-                if let Some(version) = Version::find(text) {
+                // Sticks for PCs have no kernel for ARM boards, and the other way round.
+                let kernel = path(&[&folder, "/", &kernel_name(self.arch)]);
+                if let Some(version) = Version::find(text)
+                    && fs::stat(&kernel).is_ok()
+                {
                     found = Some((Text::from(&*folder), version));
                 }
             }
@@ -176,8 +187,7 @@ impl Update {
             }
             let _ = write!(url, "{RELEASE_FILES}{}", &*version_text(version));
         }
-        let mut kernel: Text<32> = Text::default();
-        let _ = write!(kernel, "kernel-{}.elf", self.arch);
+        let kernel = kernel_name(self.arch);
         let what = tr("Checking the version", "Sprawdzanie wersji");
         let data = fetch_one(window, &url, "version", what, 0, STEPS, failed)?;
         let text = core::str::from_utf8(&data).unwrap_or("");
@@ -189,8 +199,10 @@ impl Update {
         let sums = fetch_one(window, &url, "sums", what, 1, STEPS, failed)?;
         let sums = core::str::from_utf8(&sums).map_err(|_| failed)?;
         self.check_author(sums, &data)?;
-        let what = tr("Downloading the boot menu", "Pobieranie menu startowego");
-        fetch_one(window, &url, "grub.cfg", what, 2, STEPS, failed)?;
+        if !IS_BOARD {
+            let what = tr("Downloading the boot menu", "Pobieranie menu startowego");
+            fetch_one(window, &url, "grub.cfg", what, 2, STEPS, failed)?;
+        }
         let what = tr("Downloading the system", "Pobieranie systemu");
         fetch_one(window, &url, &kernel, what, 3, STEPS, failed)?;
         for (step, package) in PACKAGES.iter().enumerate() {
@@ -248,17 +260,20 @@ impl Update {
         let version = fs::read(&path(&[&self.source, "/version"])).map_err(|_| unreadable)?;
         self.check_author(sums, &version)?;
 
-        let mut kernel_name: Text<32> = Text::default();
-        let _ = write!(kernel_name, "kernel-{}.elf", self.arch);
+        let kernel_name = kernel_name(self.arch);
         let expected_kernel = sha256::expected(sums, &kernel_name).ok_or(damaged)?;
 
-        let grub_expected = sha256::expected(sums, "grub.cfg").ok_or(damaged)?;
-        let grub = fs::read(&path(&[&self.source, "/grub.cfg"])).map_err(|_| unreadable)?;
-        if sha256::digest(&grub) != grub_expected
-            || !core::str::from_utf8(&grub).is_ok_and(|g| g.contains("multiboot"))
-        {
-            println!("[update] grub.cfg: invalid or wrong SHA-256");
-            return Err(damaged);
+        let mut grub = None;
+        if !IS_BOARD {
+            let expected = sha256::expected(sums, "grub.cfg").ok_or(damaged)?;
+            let file = fs::read(&path(&[&self.source, "/grub.cfg"])).map_err(|_| unreadable)?;
+            if sha256::digest(&file) != expected
+                || !core::str::from_utf8(&file).is_ok_and(|g| g.contains("multiboot"))
+            {
+                println!("[update] grub.cfg: invalid or wrong SHA-256");
+                return Err(damaged);
+            }
+            grub = Some(file);
         }
 
         // Those that are there and right.
@@ -281,7 +296,7 @@ impl Update {
 
         // After an update that could not replace all programs, the kernel is the new one already,
         // and the one to go back to must stay.
-        let installed = path(&[BOOT, "/", &kernel_name]);
+        let installed = installed_kernel(self.arch, "");
         let given = path(&[&self.source, "/", &kernel_name]);
         let has_installer = self.is_vm && fs::stat(INSTALLER_KERNEL).is_ok();
         if self.is_vm {
@@ -292,7 +307,7 @@ impl Update {
         } else if !hash_file_chunked(&installed, &mut progress)
             .is_ok_and(|sum| sum == expected_kernel)
         {
-            self.replace_kernel(window, &kernel_name, expected_kernel, &grub)?;
+            self.replace_kernel(window, &kernel_name, expected_kernel, grub.as_deref())?;
         }
 
         // Then everything below `/system`.
@@ -344,7 +359,7 @@ impl Update {
         window: &mut Window,
         kernel_name: &str,
         expected_kernel: [u8; 32],
-        grub: &[u8],
+        grub: Option<&[u8]>,
     ) -> core::result::Result<(), &'static str> {
         let unreadable = tr(
             "The update source cannot be read.",
@@ -361,11 +376,9 @@ impl Update {
 
         // Stream the kernel in 256 KiB chunks straight to `kernel-<arch>.new.elf` while checking
         // the ELF header and computing its SHA-256, so we never hold 15 MiB in RAM or block vfsd.
-        let installed = path(&[BOOT, "/", kernel_name]);
-        let mut old: Text<64> = Text::default();
-        let _ = write!(old, "{BOOT}/kernel-{}.old.elf", self.arch);
-        let mut new: Text<64> = Text::default();
-        let _ = write!(new, "{BOOT}/kernel-{}.new.elf", self.arch);
+        let installed = installed_kernel(self.arch, "");
+        let old = installed_kernel(self.arch, ".old");
+        let new = installed_kernel(self.arch, ".new");
         let src_kernel = path(&[&self.source, "/", kernel_name]);
 
         let mut progress = Progress::new(
@@ -377,7 +390,7 @@ impl Update {
         let copied_sum = copy_and_hash_chunked(
             &src_kernel,
             &new,
-            true,
+            !IS_BOARD,
             &mut progress,
             unreadable,
             damaged,
@@ -421,7 +434,9 @@ impl Update {
         }
         let grub_new = path(&[BOOT, "/grub.cfg.new"]);
         let grub_dst = path(&[BOOT, "/grub.cfg"]);
-        if fs::write(&grub_new, grub).is_ok() {
+        if let Some(grub) = grub
+            && fs::write(&grub_new, grub).is_ok()
+        {
             let _ = fs::remove(&grub_dst);
             if fs::rename(&grub_new, &grub_dst).is_err() {
                 let _ = fs::write(&grub_dst, grub);
@@ -484,6 +499,23 @@ fn give_kernel(
         return Err(failed);
     }
     Ok(())
+}
+
+/// The kernel among the files of an update.
+fn kernel_name(arch: &str) -> Text<32> {
+    let mut name = Text::default();
+    let end = if IS_BOARD { "img" } else { "elf" };
+    let _ = write!(name, "kernel-{arch}.{end}");
+    name
+}
+
+/// The kernel that starts this computer. `kind` is `.new` or `.old` for the ones beside it.
+fn installed_kernel(arch: &str, kind: &str) -> Text<96> {
+    if IS_BOARD {
+        path(&["/boot/kernel8", kind, ".img"])
+    } else {
+        path(&[BOOT, "/kernel-", arch, kind, ".elf"])
+    }
 }
 
 /// `<package>-<arch>.hspkg`
@@ -1033,6 +1065,14 @@ fn draw(window: &mut Window, update: &Update) {
             tr(
                 "Done. The old system stays in the menu Machine of Hollow Star VM.",
                 "Gotowe. Stary system zostaje w menu Maszyna aplikacji Hollow Star VM.",
+            ),
+            OK_GREEN,
+            tr("Restart", "Uruchom ponownie"),
+        ),
+        State::Done if IS_BOARD => (
+            tr(
+                "Done. The old kernel stays on the card as kernel8.old.img.",
+                "Gotowe. Stare jądro zostaje na karcie jako kernel8.old.img.",
             ),
             OK_GREEN,
             tr("Restart", "Uruchom ponownie"),

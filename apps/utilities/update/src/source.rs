@@ -14,10 +14,27 @@ pub const BOOT: &str = "/boot/hollow-star";
 /// One line such as `http://<computer>:8000` or `https://...`, a folder with the same files as
 /// `/hollow-star` on a stick (`./delta.sh update-folder` makes them).
 pub const ADDRESS_FILES: [&str; 2] = ["/user/config/update-url", "/boot/hollow-star/update-url"];
-/// Without such a file: the releases on GitHub, first their list, then the files of one.
-pub const RELEASES: &str =
-    "https://api.github.com/repos/natamodrz/hollow-star-os/releases?per_page=10";
-pub const RELEASE_FILES: &str = "https://github.com/natamodrz/hollow-star-os/releases/download/v";
+/// Without such a file: the releases on GitHub, first their list, then the files of one. ARM boards
+/// have their own repository.
+#[cfg(not(target_arch = "aarch64"))]
+macro_rules! repository {
+    () => {
+        "natamodrz/hollow-star-os"
+    };
+}
+#[cfg(target_arch = "aarch64")]
+macro_rules! repository {
+    () => {
+        "natamodrz/hollow-star-os-arm"
+    };
+}
+pub const RELEASES: &str = concat!(
+    "https://api.github.com/repos/",
+    repository!(),
+    "/releases?per_page=10"
+);
+pub const RELEASE_FILES: &str =
+    concat!("https://github.com/", repository!(), "/releases/download/v");
 /// `0` there leaves out test versions.
 pub const TESTS_FILE: &str = "/user/config/update-tests";
 
@@ -45,9 +62,8 @@ pub fn newer_than(current: Version, is_incomplete: bool) -> Version {
 }
 
 /// Whether the system is on a disk of its own, and not a live system.
-// TODO(TBA-26): there are no releases for ARM boards before stage 6.
 pub fn is_installed() -> bool {
-    cfg!(not(target_arch = "aarch64")) && fs::stat("/boot/hollow-star/installed").is_ok()
+    fs::stat("/boot/hollow-star/installed").is_ok()
 }
 
 /// Whether the app Hollow Star VM starts this system with a kernel of its own.

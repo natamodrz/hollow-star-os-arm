@@ -72,7 +72,7 @@ Everything a program can use lies below 2 GiB, so an address returned by a syste
 ### ARM64 Boards (`aarch64`, TBA-26)
 The architecture is in `kernel/src/arch/aarch64`, and everything about the board in `hal/board-raspi3b`. `kernel/src/arch/mod.rs` and `kernel/src/board/` choose between it and PCs, and the rest of the kernel is the same code.
 
-- **Start:** the firmware loads `target/kernel8.img` at physical `0x8_0000`. `boot.rs` goes from EL3 or EL2 down to EL1, clears `.bss`, builds the first page tables and jumps to `kernel_main(0, device tree)`. The other cores wait in the spin table of the firmware until `arch::ap_boot` gives them an address.
+- **Start:** the firmware loads `target/kernel8.img` at physical `0x8_0000` (`config.txt` says so). If it is further up, `boot.rs` moves it down first. It goes from EL3 or EL2 down to EL1, clears `.bss`, builds the first page tables and jumps to `kernel_main(0, device tree)`. The other cores wait in the spin table of the firmware until `arch::ap_boot` gives them an address.
 - **Address space:** programs have `TTBR0` with the same ranges as on PCs. The kernel has `TTBR1`: physical memory at `0xFFFF_8000_0000_0000`, its image at `0xFFFF_FFFF_8000_0000`. 4 KiB pages in 4 levels, `W^X`, and neither side can execute pages of the other.
 - **Page table entries** have their own bits (`mmu::entry`), and `paging.rs` works with names for them. ARM does not set "used" by itself: the first use is a fault that `mark_used` answers. New code needs `arch::code_written`, because the caches for data and instructions are separate.
 - **Exceptions** get the numbers of PCs (`13` for a forbidden instruction, `14` for a page), so that `fault.rs`, `init` and programs need no other cases.
@@ -84,9 +84,12 @@ The architecture is in `kernel/src/arch/aarch64`, and everything about the board
 - **Clock:** the boards have none with a battery. `drv-rtc` counts from the time that NTP sets (`counted.rs`); before that, the desktop shows no clock.
 - **Network:** adapters are USB devices, also the chip of the Raspberry Pi 3B. `drv-usb` (`network.rs`) knows CDC-ECM and LAN95xx. `drv-net` has the TCP/IP stack as on PCs, and `drivers/drv-net/src/usb.rs` as its card. Both share memory with a queue for each direction (`frames.rs`, `MSG_USB_FRAMES`) and wake each other (`MSG_USB_WAKE`). The channel that waits for a frame is the only one with an interrupt.
 - **Sound:** the headphone jack has no chip, but two pins that a clock switches very fast (PWM). `drv-audio` (`pwm.rs`) turns samples into numbers for them, and a DMA channel copies those from a ring of pages. The pins and their clock are set in `hal/board-raspi3b/src/sound.rs`. The Zero 2 W has no jack.
-- **Build and test:** `ARCH=aarch64 ./delta.sh build|check|smoke`. `ARCH=all` still means the two kinds of PCs.
+- **Memory card:** `ARCH=aarch64 ./delta.sh card` makes `target/hollow-star-os-raspi.img` with `/boot` (firmware, `config.txt` from `tools/raspi-config.txt`, `kernel8.img`) and `/system`. The first start adds `/user` on the rest of the card: `vfsd` calls `finish_card` (`fs/src/install.rs`), which formats the partition before it writes it into the table, so a power failure only means doing it again. It touches only a disk with exactly these two partitions and the file `/boot/hollow-star/card`. How to use it: [guides/raspberry-pi.md](guides/raspberry-pi.md).
+- **Updates:** Update takes `kernel-aarch64.img` and `<package>-aarch64.hspkg` from the releases of `hollow-star-os-arm`, signed with the same key as those for PCs. It replaces `/boot/kernel8.img` and keeps the old one as `kernel8.old.img`. There is no boot menu, so going back is a change in `config.txt`.
+- **Swap file:** as on PCs, on cards where `/user` has room for three times its size.
+- **Build and test:** `ARCH=aarch64 ./delta.sh build|check|smoke|ci|card|update-folder`. `ARCH=all` still means the two kinds of PCs. The smoke test starts a copy of the card with the kernel that is on it.
 
-QEMU does not show missing cache maintenance, the real start of the cores, or the timing of the card. It has no LAN95xx, and nothing that plays the jack. These need a test on a board.
+QEMU does not run the firmware, and does not show missing cache maintenance, the real start of the cores, or the timing of the card. It has no LAN95xx, and nothing that plays the jack. These need a test on a board.
 
 ### Boot Entry Contract (`_start32` at physical `0x0010_0000`)
 - Both `x86` (`i686`) and `x86_64` kernels embed **both Multiboot1 (`0x1BADB002`) and Multiboot2 (`0xE85250D6`)** headers inside `.multiboot` at the start of the `0x0010_0000` (1 MiB) load image:

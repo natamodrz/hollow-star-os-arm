@@ -524,6 +524,19 @@ impl Fat32 {
 
     /// Unique 8.3 name for systems without long names.
     fn short_name(&self, disk: &mut dyn Disk, dir: u32, name: &str) -> Result<[u8; 11]> {
+        let mut is_free = |short: &[u8; 11]| {
+            let mut taken = false;
+            self.walk(disk, dir, &mut |_, slot, _| {
+                taken = slot[..11] == *short;
+                !taken
+            })?;
+            Ok(!taken)
+        };
+        if let Some(short) = exact_short_name(name)
+            && is_free(&short)?
+        {
+            return Ok(short);
+        }
         let (base, extension) = name.rsplit_once('.').unwrap_or((name, ""));
         let simple = |text: &str, out: &mut [u8]| {
             let letters = text.bytes().filter(u8::is_ascii_alphanumeric);
@@ -546,12 +559,7 @@ impl Fat32 {
             }
             at += 1 + digits;
             short[at..8].fill(b' ');
-            let mut taken = false;
-            self.walk(disk, dir, &mut |_, slot, _| {
-                taken = slot[..11] == short;
-                !taken
-            })?;
-            if !taken {
+            if is_free(&short)? {
                 return Ok(short);
             }
         }
@@ -954,6 +962,24 @@ impl LongName {
         }
         core::str::from_utf8(&text[..len]).unwrap_or("?")
     }
+}
+
+/// `name` in capital letters, if it is short enough. The Raspberry Pi looks for `bootcode.bin` only by
+/// its short name.
+fn exact_short_name(name: &str) -> Option<[u8; 11]> {
+    let (base, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    if base.is_empty() || name.ends_with('.') {
+        return None;
+    }
+    let mut short = [b' '; 11];
+    for (text, place) in [(base, 0..8), (extension, 8..11)] {
+        let place = short[place].get_mut(..text.len())?;
+        for (target, byte) in place.iter_mut().zip(text.bytes()) {
+            let allowed = byte.is_ascii_alphanumeric() || b"_-$%!#&()@^'{}`".contains(&byte);
+            *target = allowed.then(|| byte.to_ascii_uppercase())?;
+        }
+    }
+    Some(short)
 }
 
 fn same_name(a: &str, b: &str) -> bool {

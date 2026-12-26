@@ -3,7 +3,7 @@
 > [!TIP]
 > The full beginner-friendly documentation with screenshots, code samples, Polish translations (`pl/`), and dedicated AI agent documentation (`agentic/`) lives in the companion repository: **[natamodrz/hollow-star-os-docs](https://github.com/natamodrz/hollow-star-os-docs)**.
 
-Three guides for people and AI agents. Each has the same technical content twice:
+Guides for people and AI agents. Each has the same technical content twice:
 
 - **For people:** explanations and an example walked through step by step.
 - **For AI agents:** a short checklist with exact commands, the files to change, what is forbidden
@@ -14,6 +14,7 @@ Three guides for people and AI agents. Each has the same technical content twice
 | [apps.md](apps.md) | write a new program with a window, put it on the disk or in a package (`.hspkg`) |
 | [porting-linux.md](porting-linux.md) | build a C program from Linux or another Unix with `libdelta-posix` |
 | [drivers.md](drivers.md) | support new hardware: write or port a driver that runs in Ring 3 |
+| [raspberry-pi.md](raspberry-pi.md) | start the system on a Raspberry Pi 3 or Zero 2 W: make the memory card, update it |
 
 The examples are real code in the repository and build in `./delta.sh ci`, so they cannot go out of
 date: `apps/hello-window` (Rust, window), `apps/hello-c` and `apps/posix-test` (C),

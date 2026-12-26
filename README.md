@@ -112,6 +112,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **`x86` (32-bit `i686`)** | Intel Atom N270/N280/N450 (32-bit), Celeron M, Pentium M, VIA C7 (`256 MiB+` RAM) | Legacy BIOS and IA-32 UEFI | **Works** (QEMU and an eMachines eM250 netbook) |
 | **`x86_64` (64-bit)** | Intel Atom N450/N550/D525, Core 2 Duo, early Core i3/i5 (`512 MiB+` RAM) | Legacy BIOS and x86_64 UEFI | **Works** (QEMU and a ThinkPad L540) |
+| **`aarch64` (64-bit ARM)** | Raspberry Pi 3 and Zero 2 W | Firmware of the board, from a memory card | **In progress** (QEMU; not yet tested on a board) |
 
 ---
 
@@ -213,8 +214,9 @@ This repository uses `MAJOR.MILESTONE.PATCH`:
 ARCH=x86 ./delta.sh smoke
 ARCH=x86_64 ./delta.sh smoke
 
-# The same system for the Raspberry Pi 3 (in progress: there is no image for the memory card yet)
-ARCH=aarch64 ./delta.sh smoke
+# The same system for the Raspberry Pi 3 and Zero 2 W: tests, and an image for the memory card
+ARCH=aarch64 ./delta.sh ci
+ARCH=aarch64 ./delta.sh card
 
 # Formatting and Clippy checks (-D warnings) for both i686 and x86_64
 ./delta.sh check
@@ -244,6 +246,9 @@ The first build needs `grub-mkimage` and the GRUB modules. Debian and Ubuntu: `a
 ./delta.sh iso
 ```
 This makes `target/hollow-star-os.iso` for PCs with a BIOS or UEFI (32-bit and 64-bit). Burn it to a CD or DVD, or start it in QEMU with `-cdrom target/hollow-star-os.iso`. The system runs from memory, so the disc can be taken out.
+
+### Try it on a Raspberry Pi
+The Raspberry Pi 3 and Zero 2 W start it from a memory card: see [docs/guides/raspberry-pi.md](docs/guides/raspberry-pi.md). So far it has only been tested in QEMU.
 
 ### Install it on a hard disk or SSD
 Start the system from the USB stick, the disc or the network and double-click **Install** on the desktop. It puts Hollow Star OS into the free space of the disk, next to other systems, or on the whole disk. Partitions of other systems stay, and the start menu offers them. Try it on a copy of a disk image first; it has not been tested on a real computer yet.

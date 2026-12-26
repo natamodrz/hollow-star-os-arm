@@ -7,7 +7,7 @@
 - **Primary Architecture Targets:**
   1. **`x86` (32-bit `i686` via `targets/i686-unknown-none.json`):** Classic netbooks and legacy laptops (Intel Atom N270/N280/N450 32-bit, Celeron M, Pentium M, VIA C7, Eee PC / Aspire One / NC10, `256 MiB – 2 GiB` RAM, BIOS/Multiboot + IA-32 UEFI).
   2. **`x86_64` (64-bit `x86_64-unknown-none`):** normal amd64 desktops and laptops, 64-bit netbooks and dual-core PCs (Atom N450/N550/D525, Core 2 Duo, early Core i3/i5, `512 MiB – 8+ GiB` RAM, BIOS/Multiboot2 + UEFI).
-  3. **`aarch64` (in progress, TBA-26 in `docs/features_tba.md`):** the same system for the Raspberry Pi 3 and Zero 2 W, to replace Hollow Star OS Deck. Build and test with `ARCH=aarch64 ./delta.sh check|smoke`. Code for PCs only needs `#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]`.
+  3. **`aarch64` (in progress, TBA-26 in `docs/features_tba.md`):** the same system for the Raspberry Pi 3 and Zero 2 W, to replace Hollow Star OS Deck. Build and test with `ARCH=aarch64 ./delta.sh check|smoke|ci`; `card` makes the memory card (`docs/guides/raspberry-pi.md`). Code for PCs only needs `#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]`.
 - **Portability Rule:** Never hardcode PC/board-specific I/O ports, PIC/APIC, or MMIO addresses inside `kernel/`. Always go through `hal-core` traits and `hal/board-pc`, `hal/board-raspi3b` (or future board/ACPI abstractions).
 
 ## Core Architecture & Distinguishing Pillars
@@ -36,6 +36,7 @@ Read the matching guide in `docs/guides/` before the task (each has a short "For
 - New program, window or `.hspkg` package → `docs/guides/apps.md` (start with `tools/new-app.sh <Name> [--c]`).
 - C program from Linux/Unix with `libdelta-posix` → `docs/guides/porting-linux.md`.
 - New hardware or driver → `docs/guides/drivers.md` (licenses: never copy GPL-2.0-only code).
+- Raspberry Pi: memory card, firmware, updates → `docs/guides/raspberry-pi.md`.
 - Before every commit run `tools/agent-check.sh` (`--full` also runs `./delta.sh ci`).
 - The disk of the development Mac is small: build and test on the server with `tools/remote.sh ./delta.sh build`, `tools/remote.sh tools/agent-check.sh --full` and so on (address in `git config delta.remote`, never in a file). Only `cargo fmt` runs locally.
 
