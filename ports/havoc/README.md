@@ -4,7 +4,7 @@
 ordinary program from Linux here: no code for Hollow Star OS, only another shell and `TERMCAP`.
 
 ```bash
-ports/havoc/build.sh x86_64          # or x86; --pack also makes target/ports/Havoc-<arch>.hspkg
+ports/havoc/build.sh x86_64          # or x86, aarch64; --pack also makes target/ports/Havoc-<arch>.hspkg
 ```
 
 The program goes to `/user/apps/Havoc.hsapp`. It is not on the disks of the system: install the package.

@@ -82,9 +82,11 @@ The architecture is in `kernel/src/arch/aarch64`, and everything about the board
 - **Screen:** `hal/board-raspi3b` asks the firmware for pixels (`screen.rs`) in the size of the connected screen, or 1280x720, and hands them on like a bootloader of a PC. So `drv-fb`, the desktop and the message after a panic need nothing of their own.
 - **Input:** `drv-usb` has a driver for the DWC2 (`dwc2.rs`, `USB_BOARD`), with a channel for each source and translation for slow devices behind a fast hub. `drv-ps2` is only the input server there. Memory for the controller is not cached.
 - **Clock:** the boards have none with a battery. `drv-rtc` counts from the time that NTP sets (`counted.rs`); before that, the desktop shows no clock.
+- **Network:** adapters are USB devices, also the chip of the Raspberry Pi 3B. `drv-usb` (`network.rs`) knows CDC-ECM and LAN95xx. `drv-net` has the TCP/IP stack as on PCs, and `drivers/drv-net/src/usb.rs` as its card. Both share memory with a queue for each direction (`frames.rs`, `MSG_USB_FRAMES`) and wake each other (`MSG_USB_WAKE`). The channel that waits for a frame is the only one with an interrupt.
+- **Sound:** the headphone jack has no chip, but two pins that a clock switches very fast (PWM). `drv-audio` (`pwm.rs`) turns samples into numbers for them, and a DMA channel copies those from a ring of pages. The pins and their clock are set in `hal/board-raspi3b/src/sound.rs`. The Zero 2 W has no jack.
 - **Build and test:** `ARCH=aarch64 ./delta.sh build|check|smoke`. `ARCH=all` still means the two kinds of PCs.
 
-QEMU does not show missing cache maintenance, the real start of the cores, or the timing of the card. These need a test on a board.
+QEMU does not show missing cache maintenance, the real start of the cores, or the timing of the card. It has no LAN95xx, and nothing that plays the jack. These need a test on a board.
 
 ### Boot Entry Contract (`_start32` at physical `0x0010_0000`)
 - Both `x86` (`i686`) and `x86_64` kernels embed **both Multiboot1 (`0x1BADB002`) and Multiboot2 (`0xE85250D6`)** headers inside `.multiboot` at the start of the `0x0010_0000` (1 MiB) load image:

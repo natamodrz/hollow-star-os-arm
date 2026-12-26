@@ -11,6 +11,7 @@ mod irq;
 mod mailbox;
 mod mmio;
 mod screen;
+mod sound;
 mod timer;
 mod uart;
 
@@ -47,6 +48,10 @@ const USB: usize = DEVICES + 0x98_0000;
 const USB_IRQ: u8 = 9;
 /// Where devices that use memory themselves see it, without the cache of the graphics processor.
 const MEMORY_FOR_DEVICES: u32 = 0xC000_0000;
+
+const DMA: usize = DEVICES + 0x7000;
+const CLOCKS: usize = DEVICES + 0x10_1000;
+const PWM: usize = DEVICES + 0x20_C000;
 
 const CORES: usize = 4;
 
@@ -105,6 +110,10 @@ impl Raspi {
         console.init();
         card::use_pins();
         mailbox::power_usb();
+        let kind = kind(mailbox::revision());
+        if has_jack(kind) {
+            sound::start();
+        }
         let (cpu_brand, cpu_brand_len) = processor();
         Self {
             console,
@@ -112,7 +121,7 @@ impl Raspi {
             timer: GenericTimer,
             boot_info,
             info: BoardInfo {
-                name: board_name(mailbox::revision()),
+                name: board_name(kind),
                 arch: ArchKind::Aarch64,
                 cpu_vendor: *b"ARM Limited ",
                 cpu_brand,
@@ -155,15 +164,30 @@ fn reset(partition: u32) {
     power.write(CONTROL, PASSWORD | control | FULL_RESET);
 }
 
+// Kinds of boards.
+const MODEL_3B: u32 = 0x08;
+const MODEL_3B_PLUS: u32 = 0x0D;
+const MODEL_3A_PLUS: u32 = 0x0E;
+const ZERO_2W: u32 = 0x12;
+
 /// The kind of board is in bits 4 to 11 of its number.
-fn board_name(revision: Option<u32>) -> &'static str {
+fn kind(revision: Option<u32>) -> Option<u32> {
     const NEW_NUMBERS: u32 = 1 << 23;
     let revision = revision.filter(|number| number & NEW_NUMBERS != 0);
-    match revision.map(|number| number >> 4 & 0xFF) {
-        Some(0x08) => "Raspberry Pi 3 Model B (BCM2837)",
-        Some(0x0D) => "Raspberry Pi 3 Model B+ (BCM2837)",
-        Some(0x0E) => "Raspberry Pi 3 Model A+ (BCM2837)",
-        Some(0x12) => "Raspberry Pi Zero 2 W (BCM2710A1)",
+    revision.map(|number| number >> 4 & 0xFF)
+}
+
+/// Whether it has the jack for headphones.
+fn has_jack(kind: Option<u32>) -> bool {
+    matches!(kind, Some(MODEL_3B | MODEL_3B_PLUS | MODEL_3A_PLUS))
+}
+
+fn board_name(kind: Option<u32>) -> &'static str {
+    match kind {
+        Some(MODEL_3B) => "Raspberry Pi 3 Model B (BCM2837)",
+        Some(MODEL_3B_PLUS) => "Raspberry Pi 3 Model B+ (BCM2837)",
+        Some(MODEL_3A_PLUS) => "Raspberry Pi 3 Model A+ (BCM2837)",
+        Some(ZERO_2W) => "Raspberry Pi Zero 2 W (BCM2710A1)",
         _ => Raspi::NAME,
     }
 }
@@ -228,13 +252,23 @@ impl Board for Raspi {
         }
     }
 
-    // TODO(TBA-26): sound, stage 5.
     fn disk_controllers(&self) -> DeviceList {
         DeviceList::NONE
     }
 
     fn sound_controllers(&self) -> DeviceList {
-        DeviceList::NONE
+        let mut controllers = DeviceList::NONE;
+        if has_jack(kind(mailbox::revision())) {
+            let device = |kind, registers: usize| Device {
+                kind,
+                ports: [PortRange::NONE; Device::PORTS],
+                memory: Some((registers as u64, PAGE_SIZE)),
+                irq: 0,
+            };
+            controllers.add(device(DeviceKind::Pwm(sound::CLOCK_HZ), PWM));
+            controllers.add(device(DeviceKind::PwmMemory(MEMORY_FOR_DEVICES), DMA));
+        }
+        controllers
     }
 
     fn usb_controllers(&self) -> DeviceList {
@@ -248,8 +282,16 @@ impl Board for Raspi {
         controllers
     }
 
+    /// The network chip of the board is a USB device, as all other adapters are.
     fn network_controllers(&self) -> DeviceList {
-        DeviceList::NONE
+        let mut controllers = DeviceList::NONE;
+        controllers.add(Device {
+            kind: DeviceKind::UsbNetwork(mailbox::network_address()),
+            ports: [PortRange::NONE; Device::PORTS],
+            memory: None,
+            irq: 0,
+        });
+        controllers
     }
 
     fn card_readers(&self) -> DeviceList {

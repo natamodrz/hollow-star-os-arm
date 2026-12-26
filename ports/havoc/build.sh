@@ -2,7 +2,7 @@
 # Builds havoc, a small terminal for Wayland, with tools/delta-cc: the first ordinary program from
 # Linux in a window of Hollow Star OS.
 #
-#   ports/havoc/build.sh [x86_64|x86] [--pack]
+#   ports/havoc/build.sh [x86_64|x86|aarch64] [--pack]
 #
 # The sources are downloaded once to target/ports/downloads (checked with SHA-256). The program is
 # target/ports/havoc-<arch>/havoc and goes to /system/apps/Havoc.hsapp; with --pack it is also packed as
@@ -15,7 +15,8 @@ PACK="${2:-}"
 case "$ARCH" in
   x86_64) ;;
   x86|i686) ARCH=x86 ;;
-  *) echo "usage: ports/havoc/build.sh [x86_64|x86] [--pack]" >&2; exit 2 ;;
+  aarch64) ;;
+  *) echo "usage: ports/havoc/build.sh [x86_64|x86|aarch64] [--pack]" >&2; exit 2 ;;
 esac
 VERSION=0.7.0-git
 COMMIT=ae9d676b8a16a89e392a0c2e19402686bf91f263

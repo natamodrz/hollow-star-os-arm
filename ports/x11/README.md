@@ -1,6 +1,6 @@
 # X11 for Hollow Star OS
 
-`ports/x11/build.sh [x86_64|x86]` builds the X libraries, Xwayland, `xkbcomp`, `xeyes`, `xclock` and
+`ports/x11/build.sh [x86_64|x86|aarch64]` builds the X libraries, Xwayland, `xkbcomp`, `xeyes`, `xclock` and
 `xterm` with `tools/delta-cc`. The sources in `sources.txt` are downloaded once to `target/ports/downloads`
 and checked with SHA-256. The computer needs `pkg-config` and `python3`.
 

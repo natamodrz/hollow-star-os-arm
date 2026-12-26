@@ -1,12 +1,13 @@
 //! System calls of `delta-abi`.
 
 use delta_abi::{
-    AUDIO_AC97, AUDIO_HDA, ControllerInfo, DISK_AHCI, DISK_IDE, DISK_RAM, DmaPageInfo,
-    FIRMWARE_TABLE, NET_ATHEROS, NET_ATHEROS_FAST, NET_E100, NET_E1000, NET_IGB, NET_RTL8139,
-    NET_RTL8169, PCI_DEVICE, PORT_NO_WAIT, POWER_CMD_BUTTON, POWER_CMD_REBOOT, POWER_CMD_SHUTDOWN,
-    PciDeviceInfo, ProcessInfo, SD_BOARD, SD_REALTEK, SD_STANDARD, SERVICE_FOR_CHILDREN,
-    START_INFO_MAX, SWAP_INFO, SWAP_NEXT, SWAP_START, ScreenInfo, SdMmioInfo, SysCaps, SyscallId,
-    USB_BOARD, USB_EHCI, USB_OHCI, USB_UHCI, USB_XHCI, UartKind, UartMmioInfo, errno,
+    AUDIO_AC97, AUDIO_DMA, AUDIO_HDA, AUDIO_PWM, ControllerInfo, DISK_AHCI, DISK_IDE, DISK_RAM,
+    DmaPageInfo, FIRMWARE_TABLE, NET_ATHEROS, NET_ATHEROS_FAST, NET_E100, NET_E1000, NET_IGB,
+    NET_RTL8139, NET_RTL8169, NET_USB, PCI_DEVICE, PORT_NO_WAIT, POWER_CMD_BUTTON,
+    POWER_CMD_REBOOT, POWER_CMD_SHUTDOWN, PciDeviceInfo, ProcessInfo, SD_BOARD, SD_REALTEK,
+    SD_STANDARD, SERVICE_FOR_CHILDREN, START_INFO_MAX, SWAP_INFO, SWAP_NEXT, SWAP_START,
+    ScreenInfo, SdMmioInfo, SysCaps, SyscallId, USB_BOARD, USB_EHCI, USB_OHCI, USB_UHCI, USB_XHCI,
+    UartKind, UartMmioInfo, errno,
 };
 use hal_core::{Device, DeviceKind, PAGE_SIZE};
 
@@ -475,8 +476,18 @@ fn controller(me: Current, index: usize) -> Result<ControllerInfo, isize> {
             irq_num = khz;
             (SD_BOARD, proc::map_device(me, phys, bytes, Access::Device)?)
         }
+        (DeviceKind::UsbNetwork([a, b, c, d, e, f]), _) => (
+            NET_USB,
+            u64::from_le_bytes([a, b, c, d, e, f, 0, 0]) as usize,
+        ),
+        (DeviceKind::Pwm(number) | DeviceKind::PwmMemory(number), Some((phys, bytes))) => {
+            irq_num = number;
+            let is_output = matches!(device.kind, DeviceKind::Pwm(_));
+            let kind = if is_output { AUDIO_PWM } else { AUDIO_DMA };
+            (kind, proc::map_device(me, phys, bytes, Access::Device)?)
+        }
         (DeviceKind::BoardUsb(memory), Some((phys, bytes))) => {
-            irq_num = memory;
+            irq_num |= memory;
             (
                 USB_BOARD,
                 proc::map_device(me, phys, bytes, Access::Device)?,

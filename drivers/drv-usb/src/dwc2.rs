@@ -1,14 +1,16 @@
 //! The DWC2 of ARM boards (Synopsys DesignWare), which has one port and serves all speeds. It has no
-//! lists of transfers in memory, but channels: registers for one transfer each. Interrupts stay off.
+//! lists of transfers in memory, but channels: registers for one transfer each. Only the channel that waits
+//! for frames of a network adapter has interrupts.
 
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use libdelta::delta_abi::{ControllerInfo, DmaPageInfo, USB_BOARD, errno};
-use libdelta::{Result, dma_page, sleep};
+use libdelta::{Result, dma_page, irq_ack, irq_bind, sleep, uptime_ms};
 
 use crate::host::{
-    ADDRESSES, DISK_MS, Endpoint, Host, MAX_PACKET, Place, Port, SLOTS, Speed, Token, wait,
+    ADDRESSES, DISK_MS, Endpoint, FRAME_ROOM, Host, MAX_PACKET, Place, Port, SLOTS, Speed, Token,
+    wait,
 };
 
 pub const KIND: u32 = USB_BOARD;
@@ -21,6 +23,7 @@ const MODE: usize = 0x00C;
 const RESET: usize = 0x010;
 const STATUS: usize = 0x014;
 const INTERRUPTS: usize = 0x018;
+const CHANNEL_INTERRUPTS: usize = 0x418;
 const RECEIVE_QUEUE: usize = 0x024;
 const SEND_QUEUE: usize = 0x028;
 const SEND_QUEUE_IN_TIME: usize = 0x100;
@@ -75,6 +78,13 @@ const WRONG_TOGGLE: u32 = 1 << 10;
 
 const TRIES: u8 = 3;
 const PAGE: usize = 4096;
+/// The channel that waits for frames of a network adapter. Those before it are for commands and reports.
+const NETWORK: usize = 7;
+/// Questions at once for an adapter that has no frame, and the pause after them.
+const PATIENCE: u32 = 50;
+const PAUSE_MS: u64 = 2;
+/// The boards have this many.
+const CHANNEL_COUNT: usize = 8;
 /// Reads of a register that take longer than two frames, for a controller that stands still.
 const SPINS: usize = 100_000;
 
@@ -85,7 +95,8 @@ struct Job {
     token: Token,
     toggle: bool,
     bytes: usize,
-    in_page: bool,
+    /// Physical address of the data.
+    memory: usize,
     /// The translator has the question, and is asked for the answer.
     asks_for_answer: bool,
     errors: u8,
@@ -96,10 +107,19 @@ pub struct Dwc2 {
     registers: usize,
     /// Where the controller sees memory.
     offset: u32,
+    irq: u32,
     page: DmaPageInfo,
-    /// For disks.
+    /// For disks and frames that are sent.
     data: DmaPageInfo,
-    channels: usize,
+    /// For frames that arrive.
+    frame: DmaPageInfo,
+    /// Gets the interrupts, or 0.
+    port: usize,
+    /// How often the network adapter had nothing since the last frame, for controllers that ask it only
+    /// once and then tell us. Others ask again by themselves.
+    refusals: u32,
+    /// When it is asked again after [`PATIENCE`].
+    pause: Option<u64>,
     jobs: [Option<Job>; SLOTS],
     /// The device counts one report more than we do.
     lost_one: [bool; SLOTS],
@@ -110,21 +130,23 @@ pub struct Dwc2 {
 
 impl Dwc2 {
     pub fn open(controller: &ControllerInfo) -> Result<Self> {
-        const CHANNEL_COUNT: usize = 0x048;
-        const MAX_CHANNELS: u32 = 16;
-        let mut host = Self {
+        /// The lowest bits of the number are the interrupt.
+        const IRQ: u32 = 0xFF;
+        let host = Self {
             registers: controller.virt_base,
-            offset: controller.irq_num,
+            offset: controller.irq_num & !IRQ,
+            irq: controller.irq_num & IRQ,
             page: dma_page()?,
             data: dma_page()?,
-            channels: 0,
+            frame: dma_page()?,
+            port: 0,
+            refusals: 0,
+            pause: None,
             jobs: [None; SLOTS],
             lost_one: [false; SLOTS],
             speeds: [Speed::High; ADDRESSES],
             translators: [(0, 0); ADDRESSES],
         };
-        let channels = (host.read(CHANNEL_COUNT) >> 14 & 0xF) + 1;
-        host.channels = channels.min(MAX_CHANNELS) as usize;
         host.write(POWER, 0);
         wait(50, || host.read(RESET) & IDLE != 0);
         host.write(RESET, CORE_RESET);
@@ -140,7 +162,8 @@ impl Dwc2 {
         // it says so.
         const USE_MEMORY: u32 = 1 << 5;
         const WAIT_FOR_WRITES: u32 = 1 << 4;
-        host.write(BUS, USE_MEMORY | WAIT_FOR_WRITES);
+        const SEND_INTERRUPTS: u32 = 1 << 0;
+        host.write(BUS, USE_MEMORY | WAIT_FOR_WRITES | SEND_INTERRUPTS);
         // Sizes and places of the queues, in numbers of 32 bits.
         const RECEIVE: u32 = 512;
         const SEND: u32 = 256;
@@ -149,7 +172,7 @@ impl Dwc2 {
         host.write(SEND_QUEUE_IN_TIME, SEND << 16 | (RECEIVE + SEND));
         host.write(RESET, EMPTY_QUEUES);
         wait(50, || host.read(RESET) & QUEUES_BUSY == 0);
-        for slot in 0..host.channels.min(SLOTS) {
+        for slot in 0..CHANNEL_COUNT {
             host.halt(slot);
         }
         // All speeds, with the clock that the cable gives.
@@ -192,7 +215,7 @@ impl Dwc2 {
 
     /// Whether the endpoint has a fixed time in which it is asked.
     fn is_timed(slot: usize) -> bool {
-        slot != 0
+        slot != 0 && slot != NETWORK
     }
 
     /// Gives the job of a slot to its channel.
@@ -245,20 +268,15 @@ impl Dwc2 {
         if Self::is_timed(slot) && self.read(FRAME) & 1 == 0 {
             target |= ODD_FRAME;
         }
-        let start = if job.in_page {
-            self.data.phys_addr
-        } else {
-            self.page.phys_addr + slot * MAX_PACKET
-        };
         let channel = channel(slot);
         self.write(channel + EVENTS, u32::MAX);
-        self.write(channel + EVENT_MASK, 0x7FF);
+        self.write(channel + EVENT_MASK, HALTED);
         self.write(channel + SPLIT, split);
         self.write(
             channel + SIZE,
             toggle << 29 | (packets as u32) << 19 | bytes as u32,
         );
-        self.write(channel + MEMORY, start as u32 | self.offset);
+        self.write(channel + MEMORY, job.memory as u32 | self.offset);
         barrier();
         self.write(channel + TARGET, target | STARTED);
     }
@@ -285,6 +303,8 @@ impl Dwc2 {
             }
             return None;
         }
+        // This also ends its interrupt.
+        self.write(channel + EVENTS, u32::MAX);
         barrier();
         let translated = self.translator(&job.to).is_some();
         if events & COMPLETE != 0 {
@@ -302,6 +322,13 @@ impl Dwc2 {
         if events & NOTHING_YET != 0 {
             if Self::is_timed(slot) {
                 return Some(Ok(None));
+            }
+            if slot == NETWORK {
+                self.refusals += 1;
+                if self.refusals > PATIENCE {
+                    self.pause = Some(uptime_ms() + PAUSE_MS);
+                    return None;
+                }
             }
             // The translator had no room, or the device needs time.
             self.again(slot, false);
@@ -373,6 +400,9 @@ fn channel(slot: usize) -> usize {
 }
 
 impl Host for Dwc2 {
+    const REPORTS: usize = NETWORK - 1;
+    const NETWORK: bool = true;
+
     fn ports(&self) -> u8 {
         1
     }
@@ -427,7 +457,7 @@ impl Host for Dwc2 {
     }
 
     fn start(&mut self, slot: usize, to: &Endpoint, token: Token, toggle: bool, bytes: usize) {
-        if slot >= self.channels {
+        if slot >= CHANNEL_COUNT {
             return;
         }
         self.set_job(
@@ -437,7 +467,7 @@ impl Host for Dwc2 {
                 token,
                 toggle,
                 bytes: bytes.min(MAX_PACKET),
-                in_page: false,
+                memory: self.page.phys_addr + slot * MAX_PACKET,
                 asks_for_answer: false,
                 errors: 0,
             },
@@ -471,7 +501,7 @@ impl Host for Dwc2 {
     fn stop(&mut self, slot: usize) {
         self.jobs[slot] = None;
         self.lost_one[slot] = false;
-        if slot < self.channels {
+        if slot < CHANNEL_COUNT {
             self.halt(slot);
         }
     }
@@ -490,6 +520,7 @@ impl Host for Dwc2 {
             None => PAGE / packet * packet,
         };
         let buffer = self.data.user_va as *mut u8;
+        self.refusals = 0;
         let mut done = 0;
         for part in data.chunks_mut(most) {
             if token == Token::Out {
@@ -503,7 +534,7 @@ impl Host for Dwc2 {
                     token,
                     toggle: *toggle,
                     bytes: part.len(),
-                    in_page: true,
+                    memory: self.data.phys_addr,
                     asks_for_answer: false,
                     errors: 0,
                 },
@@ -529,5 +560,60 @@ impl Host for Dwc2 {
             }
         }
         Ok(done)
+    }
+
+    fn listen(&mut self, from: &Endpoint, toggle: bool, port: usize) -> Result<()> {
+        const OF_CHANNELS: u32 = 1 << 25;
+        // Translators take one packet at a time, and would need us for each.
+        if self.translator(from).is_some() {
+            return Err(errno::ENODEV);
+        }
+        if self.port != port {
+            irq_bind(port, self.irq)?;
+            self.port = port;
+            self.write(CHANNEL_INTERRUPTS, 1 << NETWORK);
+            self.write(INTERRUPTS, OF_CHANNELS);
+        }
+        self.set_job(
+            NETWORK,
+            Job {
+                to: *from,
+                token: Token::In,
+                toggle,
+                bytes: FRAME_ROOM,
+                memory: self.frame.phys_addr,
+                asks_for_answer: false,
+                errors: 0,
+            },
+        );
+        Ok(())
+    }
+
+    fn heard(&mut self, frame: &mut [u8; FRAME_ROOM]) -> Option<Result<usize>> {
+        // After a frame in any direction, the next one comes soon.
+        if self
+            .pause
+            .is_some_and(|end| uptime_ms() >= end || self.refusals == 0)
+        {
+            self.pause = None;
+            self.run(NETWORK);
+        }
+        let result = self.done(NETWORK)?.map(|bytes| bytes.min(FRAME_ROOM));
+        self.refusals = 0;
+        if let Ok(bytes) = result {
+            let memory = self.frame.user_va as *const u8;
+            // SAFETY: the page is larger, and the channel stands still.
+            unsafe { memory.copy_to_nonoverlapping(frame.as_mut_ptr(), bytes) };
+        }
+        Some(result)
+    }
+
+    fn stop_listening(&mut self) {
+        self.pause = None;
+        self.stop(NETWORK);
+    }
+
+    fn interrupt_done(&mut self) {
+        let _ = irq_ack(self.irq);
     }
 }

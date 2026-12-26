@@ -1,10 +1,10 @@
 # SDL 2 for Hollow Star OS
 
 A port of [SDL 2.32.10](https://www.libsdl.org/) (Simple DirectMedia Layer, zlib license) for
-programs built with `tools/delta-cc`, on `x86` and `x86_64`.
+programs built with `tools/delta-cc`, on `x86`, `x86_64` and `aarch64`.
 
 ```bash
-ports/sdl2/build.sh x86_64          # or x86; --pack also makes target/ports/SdlTest-<arch>.hspkg
+ports/sdl2/build.sh x86_64          # or x86, aarch64; --pack also makes target/ports/SdlTest-<arch>.hspkg
 ```
 
 `./delta.sh` builds it for every disk (`SYSTEM_PORTS`), and the smoke test runs
@@ -60,7 +60,7 @@ libs="$(target/ports/sdl2-x86_64/prefix/bin/sdl2-config --libs)"
 $cc -O2 $cflags -o target/mygame mygame.c $libs
 ```
 
-For `x86`, use `DELTA_ARCH=x86` and `target/ports/sdl2-x86/`. The program goes into a bundle as
+For `x86`, use `DELTA_ARCH=x86` and `target/ports/sdl2-x86/`, and the same with `aarch64`. The program goes into a bundle as
 `Name.hsapp/exec`.
 
 ## OpenGL

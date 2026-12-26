@@ -587,6 +587,12 @@ pub const MSG_NET_RULE: u64 = 0x5AF;
 /// its text, and `1` in `flags` if it may, `0` if not, [`NET_NO_APP`] if there is none.
 pub const MSG_NET_APPS: u64 = 0x5B0;
 pub const NET_NO_APP: u32 = u32::MAX;
+/// The network server gives the USB driver ([`SVC_USB`]) shared memory for the frames of a network
+/// adapter (Standard edition): `data` is its number (64 bits) and the address of the board (6 bytes)
+/// for adapters without one. Reply: an error code in `flags`, or 0.
+pub const MSG_USB_FRAMES: u64 = 0x5B1;
+/// Between the same two, without a reply: there is something new in that memory.
+pub const MSG_USB_WAKE: u64 = 0x5B2;
 /// Settings of the network for the whole computer: lines `mode=auto|manual|off`, and for
 /// `manual` also `address=`, `mask=`, `gateway=` and `dns=` (`a.b.c.d`).
 pub const NET_CONFIG: &str = "/system/config/network.cfg";
@@ -1713,9 +1719,17 @@ pub const SD_REALTEK: u32 = 17;
 /// The slot of an ARM board, whose card is the system disk. As [`SD_STANDARD`], but registers are
 /// whole 32-bit numbers, and `irq_num` is the clock of the controller in kHz.
 pub const SD_BOARD: u32 = 18;
-/// The USB controller of an ARM board (DWC2). `irq_num` is where it sees memory: this number is
-/// added to physical addresses.
+/// The USB controller of an ARM board (DWC2). `irq_num` has the interrupt in its lowest 8 bits. The
+/// others are where the controller sees memory: they are added to physical addresses.
 pub const USB_BOARD: u32 = 19;
+/// A board without a network card of its own: adapters are USB devices, see [`MSG_USB_FRAMES`].
+/// `virt_base` is the network address of the board, whose first byte is the lowest.
+pub const NET_USB: u32 = 20;
+/// The headphone jack of an ARM board (PWM of the BCM2837). `irq_num` is its clock in Hz. The next
+/// device is [`AUDIO_DMA`].
+pub const AUDIO_PWM: u32 = 21;
+/// Copies samples to [`AUDIO_PWM`]. `irq_num` is where it sees memory, as for [`USB_BOARD`].
+pub const AUDIO_DMA: u32 = 22;
 
 /// Audio controller MMIO capability returned to `drv-audio`.
 #[repr(C)]

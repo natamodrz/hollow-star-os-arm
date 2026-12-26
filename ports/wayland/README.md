@@ -1,6 +1,6 @@
 # Wayland libraries for Hollow Star OS
 
-`ports/wayland/build.sh x86_64` (or `x86`) downloads four libraries (checked with SHA-256) and builds them
+`ports/wayland/build.sh x86_64` (or `x86`, `aarch64`) downloads four libraries (checked with SHA-256) and builds them
 as static libraries in `target/ports/wayland-<arch>/prefix`. Their sources are never committed.
 
 | Library | Version | License | What for |

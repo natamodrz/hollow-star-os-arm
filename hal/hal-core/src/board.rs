@@ -120,8 +120,15 @@ pub enum DeviceKind {
     /// The slot of a board that starts from a memory card, with the clock of its controller in kHz.
     /// It is always there, and its registers can only be used as whole 32-bit numbers.
     BoardCard(u32),
-    /// The USB controller of a board (DWC2), with the place where it sees memory.
+    /// The USB controller of a board (DWC2), with the place where it sees memory. The lowest 8 bits of
+    /// that are 0.
     BoardUsb(u32),
+    /// Network adapters are USB devices. This is the address of the board, for those without one.
+    UsbNetwork([u8; 6]),
+    /// What makes sound from numbers, with its clock in Hz (PWM of the BCM2837).
+    Pwm(u32),
+    /// Copies memory to it, with the place where it sees memory.
+    PwmMemory(u32),
     /// A PCI device without a built-in driver, for drivers from `/system/Library/Extensions`.
     /// Memory: its first memory BAR. Ports: its first two port BARs.
     Pci(PciId),

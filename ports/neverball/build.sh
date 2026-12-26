@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the game Neverball 1.6.0 for Hollow Star OS with tools/delta-cc.
 #
-#   ports/neverball/build.sh [x86_64|x86] [--pack]
+#   ports/neverball/build.sh [x86_64|x86|aarch64] [--pack]
 #
 # The sources of the game and of its libraries (zlib, libpng, libjpeg, libogg, libvorbis, SDL_ttf
 # with FreeType) are downloaded once to target/ports/downloads (checked with SHA-256). The levels
@@ -21,7 +21,8 @@ PACK="${2:-}"
 case "$ARCH" in
   x86_64) ;;
   x86|i686) ARCH=x86 ;;
-  *) echo "usage: ports/neverball/build.sh [x86_64|x86] [--pack]" >&2; exit 2 ;;
+  aarch64) ;;
+  *) echo "usage: ports/neverball/build.sh [x86_64|x86|aarch64] [--pack]" >&2; exit 2 ;;
 esac
 VERSION=1.6.0
 INSTALL=/user/apps/Neverball.hsapp

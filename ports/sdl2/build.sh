@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds SDL 2.32.10 for Hollow Star OS with tools/delta-cc, and the test program SdlTest.
 #
-#   ports/sdl2/build.sh [x86_64|x86] [--pack|--wayland]
+#   ports/sdl2/build.sh [x86_64|x86|aarch64] [--pack|--wayland]
 #
 # With --wayland the result is in target/ports/sdl2-wayland-<arch>/ and uses the Wayland server, as SDL
 # does on Linux: for programs that need Wayland themselves, and to test the server. It has no 3D there.
@@ -25,7 +25,8 @@ PACK="${2:-}"
 case "$ARCH" in
   x86_64) ;;
   x86|i686) ARCH=x86 ;;
-  *) echo "usage: ports/sdl2/build.sh [x86_64|x86] [--pack|--wayland]" >&2; exit 2 ;;
+  aarch64) ;;
+  *) echo "usage: ports/sdl2/build.sh [x86_64|x86|aarch64] [--pack|--wayland]" >&2; exit 2 ;;
 esac
 VERSION=2.32.10
 SHA256=5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165

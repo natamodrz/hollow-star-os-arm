@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the C++ standard library for tools/delta-cxx:
-#   tools/delta-cxx-sysroot.sh x86_64|x86 [path-to-llvm-project]
+#   tools/delta-cxx-sysroot.sh x86_64|x86|aarch64 [path-to-llvm-project]
 # Result in target/delta-sysroot/<arch>/: include/c++/v1 (headers) and lib/libc++.a, which holds
 # libc++ (with exceptions, RTTI, threads and std::filesystem), libc++abi (exceptions, RTTI,
 # demangling) and libunwind (DWARF unwinding over the .eh_frame that user-eh.ld keeps).
@@ -27,7 +27,8 @@ root="target/delta-sysroot/$arch"
 case "$arch" in
   x86_64) clang_target=(--target=x86_64-unknown-none-elf -mno-red-zone) ;;
   x86|i686) arch=x86; root="target/delta-sysroot/x86"; clang_target=(--target=i686-unknown-none-elf -march=i686) ;;
-  *) echo "usage: tools/delta-cxx-sysroot.sh x86_64|x86 [llvm-dir]" >&2; exit 2 ;;
+  aarch64) clang_target=(--target=aarch64-unknown-none-elf -march=armv8-a) ;;
+  *) echo "usage: tools/delta-cxx-sysroot.sh x86_64|x86|aarch64 [llvm-dir]" >&2; exit 2 ;;
 esac
 
 tools_bin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin"

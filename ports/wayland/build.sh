@@ -2,7 +2,7 @@
 # Builds what programs from Linux need to use the Wayland server (userland/wayland), with
 # tools/delta-cc:
 #
-#   ports/wayland/build.sh [x86_64|x86]
+#   ports/wayland/build.sh [x86_64|x86|aarch64]
 #
 #   libffi 3.4.6         calls functions whose arguments are known only at run time (no closures)
 #   wayland 1.23.1       libwayland-client and libwayland-cursor
@@ -19,7 +19,8 @@ ARCH="${1:-x86_64}"
 case "$ARCH" in
   x86_64) ;;
   x86|i686) ARCH=x86 ;;
-  *) echo "usage: ports/wayland/build.sh [x86_64|x86]" >&2; exit 2 ;;
+  aarch64) ;;
+  *) echo "usage: ports/wayland/build.sh [x86_64|x86|aarch64]" >&2; exit 2 ;;
 esac
 
 work="$PWD/target/ports/wayland-$ARCH"
@@ -74,20 +75,23 @@ library() {
 
 # libffi. Its configure script would write these two headers.
 ffi="$work/libffi"
-target=X86_64
-[ "$ARCH" = x86 ] && target=X86
+case "$ARCH" in
+  x86_64) target=X86_64; cpu=x86 ;;
+  x86) target=X86; cpu=x86 ;;
+  aarch64) target=AARCH64; cpu=aarch64 ;;
+esac
 sed -e "s/@TARGET@/$target/; s/@VERSION@/3.4.6/; s/@HAVE_LONG_DOUBLE@/1/; s/@HAVE_LONG_DOUBLE_VARIANT@/0/" \
   -e 's/@FFI_EXEC_TRAMPOLINE_TABLE@/0/; s/@FFI_VERSION_STRING@/3.4.6/; s/@FFI_VERSION_NUMBER@/30406/' \
   "$ffi/include/ffi.h.in" > "$prefix/include/ffi.h"
-cp "$ffi/src/x86/ffitarget.h" "$prefix/include/"
+cp "$ffi/src/$cpu/ffitarget.h" "$prefix/include/"
 {
   echo '#define EH_FRAME_FLAGS "a"'
-  echo '#define HAVE_AS_X86_PCREL 1'
+  [ "$cpu" = x86 ] && echo '#define HAVE_AS_X86_PCREL 1'
   echo '#define HAVE_ALLOCA 1'
   echo '#define HAVE_LONG_DOUBLE 1'
   echo '#define HAVE_MEMCPY 1'
   echo '#define STDC_HEADERS 1'
-  if [ "$ARCH" = x86_64 ]; then
+  if [ "$ARCH" != x86 ]; then
     echo '#define SIZEOF_DOUBLE 8'
     echo '#define SIZEOF_LONG_DOUBLE 16'
     echo '#define SIZEOF_SIZE_T 8'
@@ -102,6 +106,8 @@ cp "$ffi/src/x86/ffitarget.h" "$prefix/include/"
 files=("$ffi/src/prep_cif.c" "$ffi/src/types.c" "$ffi/src/raw_api.c" "$port/closures.c")
 if [ "$ARCH" = x86_64 ]; then
   files+=("$ffi/src/x86/ffi64.c" "$ffi/src/x86/unix64.S" "$ffi/src/x86/ffiw64.c" "$ffi/src/x86/win64.S")
+elif [ "$ARCH" = aarch64 ]; then
+  files+=("$ffi/src/aarch64/ffi.c" "$ffi/src/aarch64/sysv.S")
 else
   files+=("$ffi/src/x86/ffi.c" "$ffi/src/x86/sysv.S")
 fi
@@ -158,7 +164,7 @@ library xkbcommon "-include $xkb/config.h -I$xkb -I$xkb/src -I$xkb/src/xkbcomp" 
   "$xkb"/src/{keysym,keysym-utf,state,text,utf8,utils}.c "$xkb"/src/compose/{paths,state,table}.c \
   "$xkb/src/compose/parser.c" "$xkb"/src/xkbcomp/*.c
 
-# pixman. It looks at run time whether the processor has SSE2.
+# pixman. It looks at run time whether an x86 processor has SSE2.
 pix="$work/pixman"
 sed -e 's/@PIXMAN_VERSION_MAJOR@/0/; s/@PIXMAN_VERSION_MINOR@/44/; s/@PIXMAN_VERSION_MICRO@/2/' \
   "$pix/pixman/pixman-version.h.in" > "$pix/pixman/pixman-version.h"
@@ -171,7 +177,7 @@ cat > "$pix/pixman/pixman-config.h" <<EOF
 #define HAVE_POSIX_MEMALIGN 1
 #define HAVE_FLOAT128 0
 #define TLS __thread
-#define USE_SSE2 1
+$([ "$ARCH" = aarch64 ] || echo "#define USE_SSE2 1")
 EOF
 mkdir -p "$prefix/include/pixman-1"
 cp "$pix/pixman/pixman.h" "$pix/pixman/pixman-version.h" "$prefix/include/pixman-1/"
@@ -185,9 +191,11 @@ for file in "$pix"/pixman/pixman*.c; do
     *) files+=("$file") ;;
   esac
 done
-library pixman-1-sse2 "-I$pix/pixman -msse2 -mstackrealign" "$pix/pixman/pixman-sse2.c"
-mv "$prefix/lib/libpixman-1-sse2.a" "$work/obj/"
-mkdir -p "$work/obj/pixman-1" && cp "$work/obj/pixman-1-sse2"/*.o "$work/obj/pixman-1/"
+if [ "$ARCH" != aarch64 ]; then
+  library pixman-1-sse2 "-I$pix/pixman -msse2 -mstackrealign" "$pix/pixman/pixman-sse2.c"
+  mv "$prefix/lib/libpixman-1-sse2.a" "$work/obj/"
+  mkdir -p "$work/obj/pixman-1" && cp "$work/obj/pixman-1-sse2"/*.o "$work/obj/pixman-1/"
+fi
 library pixman-1 "-I$pix/pixman" "${files[@]}"
 
 cp "$ffi/LICENSE" "$prefix/share/licenses/libffi.txt"

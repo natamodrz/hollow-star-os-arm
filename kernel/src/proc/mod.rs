@@ -1574,7 +1574,7 @@ pub fn map_device(me: Current, phys: u64, bytes: usize, access: Access) -> Resul
 pub fn allocate_dma(me: Current) -> Result<(usize, usize), isize> {
     use DeviceKind::{
         Ac97, Ahci, Atheros, AtherosFast, BoardUsb, CardReader, E100, E1000, Ehci, Hda, Igb, Ohci,
-        Pci, RealtekReader, Rtl8139, Rtl8169, Uhci, Xhci,
+        Pci, Pwm, RealtekReader, Rtl8139, Rtl8169, Uhci, Xhci,
     };
     let uses_memory = |device: &Device| {
         matches!(
@@ -1595,6 +1595,7 @@ pub fn allocate_dma(me: Current) -> Result<(usize, usize), isize> {
                 | CardReader
                 | RealtekReader
                 | BoardUsb(_)
+                | Pwm(_)
                 | Pci(_)
         ) || device.kind == DeviceKind::Ide && device.ports[2] != PortRange::NONE
     };
@@ -1603,7 +1604,7 @@ pub fn allocate_dma(me: Current) -> Result<(usize, usize), isize> {
     }
     // Sound controllers may read the memory without asking the caches of the CPUs, as all devices
     // of ARM boards do.
-    let past_caches = |device: &Device| matches!(device.kind, Ac97 | Hda | BoardUsb(_));
+    let past_caches = |device: &Device| matches!(device.kind, Ac97 | Hda | BoardUsb(_) | Pwm(_));
     let uncached = devices(me.pid).iter().any(past_caches);
     let access = match uncached {
         // Programs may copy to it in any way, which registers would not take on ARM.

@@ -2,7 +2,7 @@
 # Builds X11 for Hollow Star OS with tools/delta-cc: the libraries (libX11, libxcb, Xt, Xaw ...),
 # Xwayland, xkbcomp, and the programs xeyes, xclock and xterm.
 #
-#   ports/x11/build.sh [x86_64|x86]
+#   ports/x11/build.sh [x86_64|x86|aarch64]
 #
 # The sources of ports/x11/sources.txt are downloaded once to target/ports/downloads (checked with
 # SHA-256). The result is in target/ports/x11-<arch>/prefix; programs from Linux find the libraries
@@ -19,7 +19,8 @@ ARCH="${1:-x86_64}"
 case "$ARCH" in
   x86_64) host=x86_64-hollowstar-linux-gnu ;;
   x86|i686) ARCH=x86; host=i686-hollowstar-linux-gnu ;;
-  *) echo "usage: ports/x11/build.sh [x86_64|x86]" >&2; exit 2 ;;
+  aarch64) host=aarch64-hollowstar-linux-gnu ;;
+  *) echo "usage: ports/x11/build.sh [x86_64|x86|aarch64]" >&2; exit 2 ;;
 esac
 export DELTA_ARCH="$ARCH"
 

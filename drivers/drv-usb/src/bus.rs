@@ -12,6 +12,7 @@ use libdelta_ui::sound::{self, Sound};
 use crate::hid::{self, Layout};
 use crate::host::{ADDRESSES, Endpoint, Host, MAX_PACKET, Place, SLOTS, Speed, Token};
 use crate::input::{self, Keyboard};
+use crate::network::{self, Adapter, Link};
 use crate::storage::Storage;
 
 const PORTS_MS: u64 = 100;
@@ -86,6 +87,7 @@ pub struct Bus<H: Host> {
     /// Uses the slot after its own number.
     sources: [Option<Source>; SLOTS - 1],
     disks: [Option<Storage>; MAX_DISKS],
+    network: Option<Adapter>,
     next_check: u64,
 }
 
@@ -97,6 +99,7 @@ impl<H: Host> Bus<H> {
             details: [Details::default(); ADDRESSES],
             sources: [const { None }; SLOTS - 1],
             disks: [const { None }; MAX_DISKS],
+            network: None,
             next_check: 0,
         }
     }
@@ -147,6 +150,22 @@ impl<H: Host> Bus<H> {
         for i in 0..self.sources.len() {
             self.check_source(i);
         }
+    }
+
+    /// Gives frames from the network adapter to the network server, and the other way round.
+    pub fn exchange(&mut self, link: &mut Link) {
+        if !H::NETWORK {
+            return;
+        }
+        match &mut self.network {
+            Some(adapter) => adapter.exchange(&mut self.host, link),
+            None => link.set_adapter(None),
+        }
+    }
+
+    /// Everything that an interrupt could be about was looked at.
+    pub fn interrupt_done(&mut self) {
+        self.host.interrupt_done();
     }
 
     /// Numbers of the disks that can be used.
@@ -338,6 +357,11 @@ impl<H: Host> Bus<H> {
                 }
             }
         }
+        let is_gone = |adapter: &mut Adapter| usize::from(adapter.device()) == address;
+        if self.network.take_if(is_gone).is_some() {
+            self.host.stop_listening();
+            sound::play(Sound::Disconnect);
+        }
         for port in 1..16 {
             self.detach((address as u8, port));
         }
@@ -356,7 +380,7 @@ impl<H: Host> Bus<H> {
         };
         self.host.prepare(address, place, speed)?;
         let mut data = [0; 256];
-        self.descriptor(&control, DEVICE, &mut data[..8])?;
+        self.descriptor(&control, DEVICE, 0, &mut data[..8])?;
         if speed != Speed::Super {
             control.packet = u16::from(data[7]).clamp(8, MAX_PACKET as u16);
         }
@@ -367,13 +391,28 @@ impl<H: Host> Bus<H> {
             speed,
             ..Details::default()
         };
-        if self.descriptor(&control, DEVICE, &mut data[..18]).is_ok() {
+        let mut configurations = 1;
+        if self
+            .descriptor(&control, DEVICE, 0, &mut data[..18])
+            .is_ok()
+        {
             details.vendor = u16::from_le_bytes([data[8], data[9]]);
             details.product = u16::from_le_bytes([data[10], data[11]]);
+            configurations = data[17];
         }
-        self.descriptor(&control, CONFIGURATION, &mut data[..9])?;
-        let length = usize::from(u16::from_le_bytes([data[2], data[3]])).clamp(9, data.len());
-        self.descriptor(&control, CONFIGURATION, &mut data[..length])?;
+        // Network adapters often have one for Windows first.
+        let mut length = self.configuration(&control, 0, &mut data)?;
+        if H::NETWORK && configurations > 1 && !network::is_standard(&data[..length]) {
+            for index in 1..configurations.min(4) {
+                length = self.configuration(&control, index, &mut data)?;
+                if network::is_standard(&data[..length]) {
+                    break;
+                }
+            }
+            if !network::is_standard(&data[..length]) {
+                length = self.configuration(&control, 0, &mut data)?;
+            }
+        }
         let number = data[5];
         let request = [0, SET_CONFIGURATION, number, 0, 0, 0, 0, 0];
         self.host.request(&control, request, &mut [])?;
@@ -383,6 +422,15 @@ impl<H: Host> Bus<H> {
             details.class = data[14];
         }
         self.details[usize::from(address)] = details;
+
+        if H::NETWORK && self.network.is_none() {
+            let names = (details.vendor, details.product);
+            self.network = Adapter::find(names, &data[..length], control);
+            if self.network.is_some() {
+                sound::play(Sound::Connect);
+                return Ok(());
+            }
+        }
 
         let mut rest = &data[..length];
         // Number of the interface, and its kind if we can use it.
@@ -452,7 +500,7 @@ impl<H: Host> Bus<H> {
         mut kind: Kind,
         from: Endpoint,
     ) -> Result<()> {
-        let free = self.sources.iter().position(Option::is_none);
+        let free = self.sources[..H::REPORTS].iter().position(Option::is_none);
         let free = free.ok_or(errno::ENOMEM)?;
         let name = match kind {
             Kind::Keyboard(_) => "Keyboard",
@@ -519,10 +567,29 @@ impl<H: Host> Bus<H> {
         Ok(())
     }
 
-    fn descriptor(&mut self, control: &Endpoint, kind: u8, data: &mut [u8]) -> Result<()> {
+    fn descriptor(
+        &mut self,
+        control: &Endpoint,
+        kind: u8,
+        index: u8,
+        data: &mut [u8],
+    ) -> Result<()> {
         let [low, high] = (data.len() as u16).to_le_bytes();
-        let request = [GET, GET_DESCRIPTOR, 0, kind, 0, 0, low, high];
+        let request = [GET, GET_DESCRIPTOR, index, kind, 0, 0, low, high];
         self.host.request(control, request, data)
+    }
+
+    /// Reads as much of a configuration as there is room for. Returns the number of bytes.
+    fn configuration(
+        &mut self,
+        control: &Endpoint,
+        index: u8,
+        data: &mut [u8; 256],
+    ) -> Result<usize> {
+        self.descriptor(control, CONFIGURATION, index, &mut data[..9])?;
+        let length = usize::from(u16::from_le_bytes([data[2], data[3]])).clamp(9, data.len());
+        self.descriptor(control, CONFIGURATION, index, &mut data[..length])?;
+        Ok(length)
     }
 }
 

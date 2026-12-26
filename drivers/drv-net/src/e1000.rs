@@ -6,7 +6,8 @@
 
 use libdelta::{Result, sleep};
 
-use crate::card::{Card, FRAME, Mmio, Page};
+use crate::card::{Card, FRAME};
+use crate::registers::{Mmio, Page};
 
 const CONTROL: usize = 0x0000;
 const STATUS: usize = 0x0008;
@@ -188,7 +189,7 @@ impl E1000 {
 }
 
 impl Card for E1000 {
-    fn mac(&self) -> [u8; 6] {
+    fn mac(&mut self) -> [u8; 6] {
         self.mac
     }
 

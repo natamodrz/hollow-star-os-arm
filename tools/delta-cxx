@@ -3,15 +3,16 @@
 
   tools/delta-cxx [clang++ options] files...       x86_64 (default)
   DELTA_ARCH=x86 tools/delta-cxx ...               32-bit x86
+  DELTA_ARCH=aarch64 tools/delta-cxx ...           64-bit ARM
 
-Behaves like `c++`: compiles C++11/17/20 with hardware x87/SSE floating point, by default
+Behaves like `c++`: compiles C++11/17/20 with hardware floating point, by default
 `-fno-exceptions -fno-rtti` (pass `-fexceptions -frtti` for programs that use them), libc++
 headers in `target/delta-sysroot/<arch>/include/c++/v1`, and links statically against
 `libc++.a` (libc++, libc++abi, libunwind; from tools/delta-cxx-sysroot.sh) and `libc.a`.
 `thread_local` works through -femulated-tls (the kernel has no thread pointer). Programs are
 linked with `user-eh.ld`, which keeps the unwinding tables exceptions need.
 
-Environment: DELTA_ARCH (x86_64 or x86), DELTA_HOST_CXX (clang++ to use), DELTA_CC_VERBOSE=1.
+Environment: DELTA_ARCH (x86_64, x86 or aarch64), DELTA_HOST_CXX (clang++ to use), DELTA_CC_VERBOSE=1.
 """
 
 import os
@@ -24,10 +25,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARCH = os.environ.get("DELTA_ARCH", "x86_64")
 if ARCH in ("i686", "i386"):
     ARCH = "x86"
-if ARCH not in ("x86", "x86_64"):
-    sys.exit("delta-cxx: DELTA_ARCH must be x86 or x86_64")
-TARGET = (["--target=x86_64-unknown-none-elf", "-mno-red-zone"] if ARCH == "x86_64"
-          else ["--target=i686-unknown-none-elf", "-march=i686"])
+if ARCH == "arm64":
+    ARCH = "aarch64"
+TARGETS = {
+    "x86_64": ["--target=x86_64-unknown-none-elf", "-mno-red-zone"],
+    "x86": ["--target=i686-unknown-none-elf", "-march=i686"],
+    "aarch64": ["--target=aarch64-unknown-none-elf", "-march=armv8-a"],
+}
+if ARCH not in TARGETS:
+    sys.exit("delta-cxx: DELTA_ARCH must be x86_64, x86 or aarch64")
+TARGET = TARGETS[ARCH]
 SYSROOT = os.path.join(ROOT, "target", "delta-sysroot", ARCH)
 FLAGS = ["-nostdlibinc", "-nostdinc++", "-fPIE",
          "-fno-exceptions", "-fno-rtti", "-femulated-tls",
@@ -65,7 +72,7 @@ def main(args):
         print(f"delta-cxx for Hollow Star OS ({ARCH}), using:")
         return run([cxx_bin, "--version"])
     if "-dumpmachine" in args:
-        print("x86_64-hollowstar-delta" if ARCH == "x86_64" else "i686-hollowstar-delta")
+        print({"x86": "i686"}.get(ARCH, ARCH) + "-hollowstar-delta")
         return 0
     ensure_sysroot()
     cxx_inc = os.path.join(SYSROOT, "include", "c++", "v1")

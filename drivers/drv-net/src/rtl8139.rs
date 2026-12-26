@@ -3,7 +3,8 @@
 
 use libdelta::{Result, sleep};
 
-use crate::card::{Card, FRAME, Page, Ports, pages_in_a_row};
+use crate::card::{Card, FRAME};
+use crate::registers::{Page, Ports, pages_in_a_row};
 
 const ADDRESS: u16 = 0x00;
 const SEND_STATUS: u16 = 0x10;
@@ -78,7 +79,7 @@ impl Rtl8139 {
 }
 
 impl Card for Rtl8139 {
-    fn mac(&self) -> [u8; 6] {
+    fn mac(&mut self) -> [u8; 6] {
         self.mac
     }
 

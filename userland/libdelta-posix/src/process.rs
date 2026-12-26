@@ -406,7 +406,6 @@ pub unsafe extern "C" fn execve(
     fail(error)
 }
 
-/// Seconds since 1970 from the clock of the PC, or since the start without one.
 /// Milliseconds since 1970. The clock chip only has whole seconds, so its time is tied to the
 /// uptime clock: the time moves on smoothly inside a second and never goes back, which waits
 /// with a deadline (`pthread_cond_timedwait`, `sem_timedwait`) need. The clock chip is read
@@ -420,7 +419,8 @@ pub fn realtime_ms() -> i64 {
     let mut offset = OFFSET.load(Ordering::Relaxed);
     if offset == UNSET || up.saturating_sub(CHECKED.load(Ordering::Relaxed)) >= 1000 {
         CHECKED.store(up, Ordering::Relaxed);
-        let chip = now().saturating_mul(1000);
+        // Without a clock this is the time since the start. Waits with a deadline need both to be equal.
+        let chip = clock_seconds().map_or(up as i64, |seconds| seconds.saturating_mul(1000));
         let guess = offset.wrapping_add(up as i64);
         // The chip shows the second that began; the time may be up to a second further.
         if offset == UNSET || guess < chip - 1000 || guess > chip + 2000 {
@@ -431,10 +431,14 @@ pub fn realtime_ms() -> i64 {
     offset + up as i64
 }
 
+/// Seconds since 1970 from the clock, or since the start without one.
 pub fn now() -> i64 {
-    let Some(clock) = libdelta::clock() else {
-        return (uptime_ms() / 1000) as i64;
-    };
+    clock_seconds().unwrap_or((uptime_ms() / 1000) as i64)
+}
+
+/// Seconds since 1970. `None`: the clock was never set, on boards whose clock has no battery.
+fn clock_seconds() -> Option<i64> {
+    let clock = libdelta::clock()?;
     let (year, month, day) = (
         i64::from(clock.year),
         i64::from(clock.month),
@@ -447,10 +451,11 @@ pub fn now() -> i64 {
     let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let of_era_days = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
     let days = era * 146_097 + of_era_days - 719_468;
-    days * 86400
+    let seconds = days * 86400
         + i64::from(clock.hour) * 3600
         + i64::from(clock.minute) * 60
-        + i64::from(clock.second)
+        + i64::from(clock.second);
+    Some(seconds)
 }
 
 /// # Safety

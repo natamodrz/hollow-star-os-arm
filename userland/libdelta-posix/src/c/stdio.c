@@ -391,8 +391,8 @@ size_t fread(void *out, size_t size, size_t count, FILE *file) {
     char *p = out;
     size_t total = size * count, done = 0;
     while (done < total) {
-        /* A byte from ungetc comes first, and the terminal gives single bytes. */
-        if (file->fd == 0 || file->unget != EOF || file->eof) {
+        /* A byte from ungetc comes first. */
+        if (file->unget != EOF || file->eof) {
             int c = fgetc(file);
             if (c == EOF) break;
             p[done++] = (char)c;

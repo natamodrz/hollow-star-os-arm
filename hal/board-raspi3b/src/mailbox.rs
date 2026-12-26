@@ -45,6 +45,13 @@ pub fn revision() -> Option<u32> {
     ask(0x0001_0002, [0; 2]).map(|[revision, _]| revision)
 }
 
+/// The network address that belongs to the board.
+pub fn network_address() -> [u8; 6] {
+    let [first, last] = ask(0x0001_0003, [0; 2]).unwrap_or_default();
+    let ([a, b, c, d], [e, f, ..]) = (first.to_le_bytes(), last.to_le_bytes());
+    [a, b, c, d, e, f]
+}
+
 /// Frequency in Hz of the clock for the controller of the memory card.
 pub fn card_clock() -> Option<u32> {
     const EMMC: u32 = 1;

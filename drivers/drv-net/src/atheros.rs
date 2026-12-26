@@ -8,7 +8,8 @@ use core::sync::atomic::{Ordering, fence};
 
 use libdelta::{Result, println, sleep, uptime_ms};
 
-use crate::card::{Card, FRAME, Mmio, Page};
+use crate::card::{Card, FRAME};
+use crate::registers::{Mmio, Page};
 
 const MAC_FROM_MEMORY: usize = 0x0218;
 const BAD_FRAMES: usize = 0x010C;
@@ -414,7 +415,7 @@ impl Atheros {
 }
 
 impl Card for Atheros {
-    fn mac(&self) -> [u8; 6] {
+    fn mac(&mut self) -> [u8; 6] {
         self.mac
     }
 

@@ -3,7 +3,8 @@
 
 use libdelta::{Result, sleep};
 
-use crate::card::{Card, FRAME, Mmio, Page};
+use crate::card::{Card, FRAME};
+use crate::registers::{Mmio, Page};
 
 const ADDRESS: usize = 0x00;
 const SEND_RING: usize = 0x20;
@@ -106,7 +107,7 @@ impl Rtl8169 {
 }
 
 impl Card for Rtl8169 {
-    fn mac(&self) -> [u8; 6] {
+    fn mac(&mut self) -> [u8; 6] {
         self.mac
     }
 

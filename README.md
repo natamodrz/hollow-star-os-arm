@@ -213,7 +213,7 @@ This repository uses `MAJOR.MILESTONE.PATCH`:
 ARCH=x86 ./delta.sh smoke
 ARCH=x86_64 ./delta.sh smoke
 
-# The same system for the Raspberry Pi 3 (in progress: the desktop works, without sound and network yet)
+# The same system for the Raspberry Pi 3 (in progress: there is no image for the memory card yet)
 ARCH=aarch64 ./delta.sh smoke
 
 # Formatting and Clippy checks (-D warnings) for both i686 and x86_64

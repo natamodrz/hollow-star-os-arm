@@ -26,8 +26,6 @@ TARGET_ARM="aarch64-unknown-none"
 TARGET_ARM_KERNEL="aarch64-unknown-none-softfloat"
 # Not for ARM boards: PC hardware, programs for Linux on x86_64, and what runs ARM64 programs there.
 PC_ONLY="board-pc drv-ata drv-power drv-host linux linux-manager lin-compat linux-tool arm64-runner"
-# TODO(TBA-26): not ported yet (stage 5).
-ARM_LATER="drv-audio drv-net"
 
 # Programs in the image of the kernel, which `desktop` and `terminal` contain. Those for lin-compat are
 # not among them.
@@ -104,7 +102,6 @@ program_dir() {
   echo "$PWD/target/$triple/release"
 }
 
-# So far without sound and network (TBA-26, stage 5).
 build_arm() {
   local flags=() profile=() packages line objcopy
   objcopy="$(find_objcopy)"
@@ -119,7 +116,7 @@ build_arm() {
   mkdir -p target
   export RUSTC_BOOTSTRAP=1 PROGRAM_DIR
   PROGRAM_DIR="$(program_dir aarch64)"
-  for packages in "drv-serial drv-sd drv-fb drv-ps2 drv-rtc drv-usb vfsd netfs swapd pipes guardian selftest $APPS $(disk_apps aarch64 | cut -d' ' -f1 | grep -vx shell | tr '\n' ' ')" \
+  for packages in "drv-serial drv-sd drv-fb drv-ps2 drv-rtc drv-usb drv-audio drv-net vfsd netfs swapd pipes guardian selftest $APPS $(disk_apps aarch64 | cut -d' ' -f1 | grep -vx shell | tr '\n' ' ')" \
     "shell" "terminal init" "desktop"; do
     info "Building EL0 programs for aarch64: $packages"
     # shellcheck disable=SC2086
@@ -206,7 +203,7 @@ cmd_check() {
     done < <(target_flags "$a")
     info "Running clippy (-D warnings) for $a..."
     local exclude="board-raspi3b"
-    [ "$a" = "aarch64" ] && exclude="kernel $PC_ONLY $ARM_LATER"
+    [ "$a" = "aarch64" ] && exclude="kernel $PC_ONLY"
     # shellcheck disable=SC2046
     RUSTC_BOOTSTRAP=1 PROGRAM_DIR="$(program_dir "$a")" \
       cargo clippy --workspace $(printf -- '--exclude %s ' $exclude) "${flags[@]}" -- -D warnings
@@ -368,17 +365,14 @@ installer_files() {
 # X11 is Xwayland, which the Wayland server starts, with xeyes to try it.
 # CxxTest checks the C++ runtime of tools/delta-cxx (exceptions, RTTI, threads, std::filesystem).
 SYSTEM_PORTS="bash busybox htop sdl2 cxx-test x11"
-# TODO(TBA-26): the others need C++ on ARM boards (stage 5).
-ARM_PORTS="bash busybox htop"
 
 # `<file>=<path>` of the ports in `$SYSTEM_PORTS` and those named in `$PORTS` for architecture
 # `$1`, as their recipe lists them in `install.txt`. Missing ones, and those older than their
 # recipe or the C library, are built first.
 port_files() {
-  local name list ports="$SYSTEM_PORTS"
-  [ "$1" = "aarch64" ] && ports="$ARM_PORTS"
+  local name list
   # shellcheck disable=SC2086
-  for name in $(printf '%s\n' $ports ${PORTS:-} | awk '!seen[$0]++'); do
+  for name in $(printf '%s\n' $SYSTEM_PORTS ${PORTS:-} | awk '!seen[$0]++'); do
     list="target/ports/$name-$1/install.txt"
     [ -f "ports/$name/build.sh" ] || { err "No port named $name in ports/"; exit 1; }
     if [ ! -f "$list" ] || [ -n "$(find "ports/$name" userland/libdelta-posix userland/libdelta \
@@ -578,7 +572,8 @@ smoke_one() {
     disk=(-drive "file=target/smoke-$arch.img,format=raw,if=sd")
     disk+=(-drive "file=target/smoke-stick.img,format=raw,if=none,id=stick")
     disk+=(-device usb-kbd -device usb-mouse -device usb-storage,drive=stick)
-    hardware+=("[sd]     Card 0")
+    disk+=(-netdev user,id=net -device usb-net,netdev=net)
+    hardware+=("[sd]     Card 0" "[usb]    Network adapter")
   elif [ "$controller" = "ahci" ]; then
     disk+=(-device ich9-ahci,id=ahci -device ide-hd,drive=disk,bus=ahci.0)
     disk+=(-device ide-cd,drive=cd,bus=ahci.1)
@@ -771,15 +766,24 @@ guardian_files() {
   echo "$folder/smoke.hspkg=/user/smoke.hspkg"
 }
 
-# TODO(TBA-26): sound and network come with stage 5.
+# QEMU has no headphone jack, so nothing here tests sound. Arm64.hsapp uses system calls as programs of
+# the Deck edition do.
 smoke_arm() {
   build_arm
-  make_disk aarch64 target/smoke-aarch64.img
+  tools/arm64_test.py target/arm64-test.elf
+  start_web
+  EXTRA_FILES="target/arm64-test.elf=/system/apps/Arm64.hsapp/exec" \
+    make_disk aarch64 target/smoke-aarch64.img
   make_disk aarch64 target/smoke-stick.img --live
-  smoke_one aarch64 card "Exit code 0;Read back: second line;POSIX OK;GUARDIAN OK;Developer mode: off;\[init]   Isolation, IPC, shared memory and cleanup OK;GNU bash, version 5;built by delta-cc;saved on a card;  pid parent" \
-    "write /user/smoke.txt saved on a card" "run /system/apps/Hello.hsapp" "run /system/apps/HelloC.hsapp" \
-    "run /system/apps/PosixTest.hsapp one two" "sudo echo GUARDIAN OK" "run /system/bin/guard" \
-    "run /system/bin/bash --version" "run /system/apps/CcHello.hsapp" "cat /user/smoke.txt" "ps"
+  smoke_one aarch64 card "Exit code 0;ARM64 OK;Read back: second line;POSIX OK;GUARDIAN OK;Developer mode: off;\[init]   Isolation, IPC, shared memory and cleanup OK;Reply from 10.0.2.2;wget: 39 bytes;wget: 20000000 bytes;Fetched over TCP from the smoke server;NET OK;GNU bash, version 5;built by delta-cc;saved on a card;SDL OK;GLES2 OK;OPENCL OK;C++ OK;  pid parent" \
+    "write /user/smoke.txt saved on a card" "run /system/apps/Hello.hsapp" "run /system/apps/Arm64.hsapp" \
+    "run /system/apps/HelloC.hsapp" "run /system/apps/PosixTest.hsapp one two" \
+    "sudo echo GUARDIAN OK" "run /system/bin/guard" \
+    "ping 10.0.2.2 2" "wget http://10.0.2.2:$WEB_PORT/hello.txt /user/wget.txt" "cat /user/wget.txt" \
+    "wget http://10.0.2.2:$WEB_PORT/large.bin /user/large.bin" "rm /user/large.bin" "run /system/apps/NetTest.hsapp" \
+    "run /system/bin/bash --version" "run /system/apps/CcHello.hsapp" "cat /user/smoke.txt" \
+    "run /system/apps/SdlTest.hsapp --selftest" "run /system/apps/Shaders.hsapp --selftest" \
+    "run /system/apps/Compute.hsapp --selftest" "run /system/apps/CxxTest.hsapp" "ps"
   # The card keeps the file when the board starts again.
   smoke_one aarch64 card "saved on a card" "cat /user/smoke.txt"
   rm -f target/smoke-aarch64.img target/smoke-stick.img

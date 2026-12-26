@@ -665,9 +665,18 @@ static void redirections(void) {
     good &= ended_well(start_with(other, NEW, 1, "copy", NULL, NULL));
     good &= read(0, text, 4) == 0 && lseek(0, 2, SEEK_SET) == 2 && read(0, text, 2) == 2 &&
             text[0] == 'b';
+    close(0);
+    check(good && holds(other, "c\nd\ne\n"), "exec with < file from the place reached");
+
+    /* A file that gets descriptor 0, as after fclose(stdin). */
+    FILE *input = fopen(other, "r");
+    good = input && fileno(input) == 0 && fgetc(input) == 'c' && ungetc('C', input) == 'C';
+    good = good && fread(text, 1, sizeof text, input) == 6 && !memcmp(text, "C\nd\ne\n", 6) &&
+           feof(input);
+    if (input) fclose(input);
     dup2(saved_input, 0);
     close(saved_input);
-    check(good && holds(other, "c\nd\ne\n"), "exec with < file from the place reached");
+    check(good, "fread from descriptor 0");
     check(ended_well(start_with(out, O_RDONLY, 0, "copy", NULL, NULL)), "exec with < file");
 
     /* posix_spawn passes them on too. */

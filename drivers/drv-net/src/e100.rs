@@ -5,7 +5,8 @@ use core::sync::atomic::{Ordering, fence};
 
 use libdelta::{Result, sleep};
 
-use crate::card::{Card, FRAME, Mmio, Page};
+use crate::card::{Card, FRAME};
+use crate::registers::{Mmio, Page};
 
 const STATUS: usize = 0x00;
 const COMMAND: usize = 0x02;
@@ -227,7 +228,7 @@ impl E100 {
 }
 
 impl Card for E100 {
-    fn mac(&self) -> [u8; 6] {
+    fn mac(&mut self) -> [u8; 6] {
         self.mac
     }
 

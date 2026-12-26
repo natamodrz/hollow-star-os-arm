@@ -2,7 +2,7 @@
 # Builds CxxTest, the test of the C++ runtime of tools/delta-cxx (exceptions, RTTI, thread_local,
 # threads, std::filesystem), as /system/apps/CxxTest.hsapp; the smoke test expects "C++ OK".
 #
-#   ports/cxx-test/build.sh [x86_64|x86]
+#   ports/cxx-test/build.sh [x86_64|x86|aarch64]
 #
 # Builds the C++ library first (tools/delta-cxx-sysroot.sh) when it is missing or older than its
 # recipe. That needs libcxx, libcxxabi and libunwind of llvm-project 18.1.3 in

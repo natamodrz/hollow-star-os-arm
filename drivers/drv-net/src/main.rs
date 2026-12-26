@@ -2,18 +2,36 @@
 #![no_main]
 
 //! Network server (`svc.net`) for wired cards: Intel PRO/100, PRO/1000 and I210, Realtek
-//! RTL8139 and RTL8101E/8168, Atheros AR8131 and AR8132.
+//! RTL8139 and RTL8101E/8168, Atheros AR8131 and AR8132. ARM boards have USB adapters instead.
 //! Gets an address by DHCP (or uses the one in `NET_CONFIG`) and offers TCP, UDP and ping sockets to programs (`MSG_NET_*`) with the
 //! stack of `userland/netstack`. Requests that cannot be answered yet wait here, so one waiting
 //! program does not stop the others. `firewall` decides who gets sockets.
 
-mod atheros;
 mod card;
-mod e100;
-mod e1000;
 mod firewall;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod atheros;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod cards;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod e100;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod e1000;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod registers;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod rtl8139;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod rtl8169;
+
+/// ARM boards have USB adapters.
+#[cfg(target_arch = "aarch64")]
+#[path = "usb.rs"]
+mod cards;
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code, reason = "a part of it is for the USB driver")]
+mod frames;
 
 use core::cell::UnsafeCell;
 
@@ -21,10 +39,9 @@ use libdelta::delta_abi::{
     IpcMessage, MSG_NET_ACCEPT, MSG_NET_APPS, MSG_NET_BIND, MSG_NET_CLOSE, MSG_NET_CONNECT,
     MSG_NET_FETCH, MSG_NET_LISTEN, MSG_NET_NAME, MSG_NET_POLL, MSG_NET_RECV, MSG_NET_RELOAD,
     MSG_NET_RULE, MSG_NET_SEND, MSG_NET_SHARE, MSG_NET_SHUTDOWN, MSG_NET_SOCKET, MSG_NET_STATUS,
-    NET_ATHEROS, NET_ATHEROS_FAST, NET_AUTO, NET_CONFIG, NET_E100, NET_E1000, NET_ICMP, NET_IGB,
-    NET_INLINE, NET_MANUAL, NET_NONBLOCK, NET_OFF, NET_PEEK, NET_POLL_MOST, NET_REPLY_INLINE,
-    NET_RTL8139, NET_RTL8169, NET_TCP, NET_UDP, NetReply, NetRequest, NetStatus, ProcessInfo,
-    SVC_NET, errno, pack_msg, unpack_msg,
+    MSG_USB_WAKE, NET_AUTO, NET_CONFIG, NET_ICMP, NET_INLINE, NET_MANUAL, NET_NONBLOCK, NET_OFF,
+    NET_PEEK, NET_POLL_MOST, NET_REPLY_INLINE, NET_TCP, NET_UDP, NetReply, NetRequest, NetStatus,
+    ProcessInfo, SVC_NET, errno, pack_msg, unpack_msg,
 };
 use libdelta::{
     Result, Shm, fs, net_controller, port_create, port_recv_timeout, port_reply, println,
@@ -107,7 +124,7 @@ struct Users {
 
 #[unsafe(no_mangle)]
 fn delta_main() -> usize {
-    match serve() {
+    match net_controller(0).and_then(|info| cards::serve(&info)) {
         Ok(()) => 0,
         Err(code) => {
             println!("[net]    Stopped: error {code}");
@@ -116,29 +133,9 @@ fn delta_main() -> usize {
     }
 }
 
-fn serve() -> Result<()> {
-    let info = net_controller(0)?;
-    match info.kind {
-        NET_E1000 => run(e1000::E1000::new(info.virt_base, false)?, info.kind),
-        NET_IGB => run(e1000::E1000::new(info.virt_base, true)?, info.kind),
-        NET_E100 => run(e100::E100::new(info.virt_base)?, info.kind),
-        NET_ATHEROS | NET_ATHEROS_FAST => {
-            let gigabit = info.kind == NET_ATHEROS;
-            run(atheros::Atheros::new(info.virt_base, gigabit)?, info.kind)
-        }
-        NET_RTL8139 => run(rtl8139::Rtl8139::new(info.virt_base as u16)?, info.kind),
-        NET_RTL8169 => run(rtl8169::Rtl8169::new(info.virt_base)?, info.kind),
-        _ => Err(errno::ENODEV),
-    }
-}
-
 fn run<C: Card>(mut card: C, kind: u32) -> Result<()> {
     // SAFETY: the only reference, for the whole life of the server, which has one thread.
     let stack = unsafe { &mut *STACK.0.get() };
-    let mac = card.mac();
-    stack.set_mac(mac);
-    let [a, b, c, d, e, f] = mac;
-    println!("[net]    Card {kind}, address {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}");
     let port = port_create(16)?;
     service_register(SVC_NET, port)?;
     let mut users = Users {
@@ -156,8 +153,19 @@ fn run<C: Card>(mut card: C, kind: u32) -> Result<()> {
         dhcp_started: false,
     };
     let (mut received, mut sent) = (0u32, 0u32);
+    let mut mac = [0; 6];
     loop {
         let now = uptime_ms();
+        if card.mac() != mac {
+            mac = card.mac();
+            stack.set_mac(mac);
+            let [a, b, c, d, e, f] = mac;
+            println!(
+                "[net]    Card {kind}, address {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"
+            );
+            // The router may know another address of an adapter that was plugged in just now.
+            settings.read = false;
+        }
         let mut busy = false;
         for _ in 0..32 {
             let Some(len) = card.receive(&mut frame) else {
@@ -193,6 +201,9 @@ fn run<C: Card>(mut card: C, kind: u32) -> Result<()> {
             busy = true;
         }
         for _ in 0..32 {
+            if !card.has_room() {
+                break;
+            }
             let Some(len) = stack.transmit(&mut frame) else {
                 break;
             };
@@ -225,6 +236,8 @@ fn run<C: Card>(mut card: C, kind: u32) -> Result<()> {
             continue;
         };
         let reply = match msg.tag {
+            // From the USB driver, when there are new frames.
+            MSG_USB_WAKE => continue,
             MSG_NET_STATUS => pack_msg(
                 MSG_NET_STATUS,
                 &NetStatus {

@@ -2,16 +2,21 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! USB keyboards, mice, disks and hubs. Sends input to `svc.kbd`. The file server asks for disks.
+//! USB keyboards, mice, disks, network adapters and hubs. Sends input to `svc.kbd`. The file server asks
+//! for disks. The network server shares memory for frames, on boards where it needs an adapter.
 
 mod bus;
 mod ehci;
 mod hid;
 mod host;
 mod input;
+mod network;
 mod ohci;
 mod storage;
 mod xhci;
+
+#[path = "../../drv-net/src/frames.rs"]
+mod frames;
 
 /// The controller that only PCs have.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -27,15 +32,16 @@ use core::fmt::{self, Write};
 
 use ehci::Ehci;
 use libdelta::delta_abi::{
-    ControllerInfo, IpcMessage, KbdDiagPacket, MSG_KBD_ACK, MSG_SD_ACK, MSG_SD_FLUSH, MSG_SD_INFO,
-    MSG_SD_READ, MSG_SD_WRITE, SVC_USB, SdIoPacket, USB_EHCI, USB_OHCI, USB_XHCI, errno, pack_msg,
-    unpack_msg,
+    ControllerInfo, IpcMessage, KbdDiagPacket, MSG_IRQ_NOTIFY, MSG_KBD_ACK, MSG_SD_ACK,
+    MSG_SD_FLUSH, MSG_SD_INFO, MSG_SD_READ, MSG_SD_WRITE, MSG_USB_FRAMES, MSG_USB_WAKE, SVC_USB,
+    SdIoPacket, USB_EHCI, USB_OHCI, USB_XHCI, errno, pack_msg, unpack_msg,
 };
 use libdelta::{
-    Result, port_create, port_recv_timeout, port_reply, println, service_register, sleep,
-    usb_controller,
+    Result, Shm, port_create, port_recv_timeout, port_reply, println, process_user,
+    service_register, sleep, uptime_ms, usb_controller,
 };
 use libdelta_ui::Text;
+use network::Link;
 use ohci::Ohci;
 use own::Own;
 use xhci::Xhci;
@@ -88,14 +94,41 @@ fn delta_main() -> usize {
     println!("[usb]    {} controllers", buses.iter().flatten().count());
     // Devices need time after they got power.
     sleep(100);
+    let mut link = None;
+    let mut next_tick = 0;
     loop {
-        for bus in buses.iter_mut().flatten() {
-            with!(bus, bus => bus.tick());
+        // Frames may come much more often than anything else.
+        if link.is_none() || uptime_ms() >= next_tick {
+            for bus in buses.iter_mut().flatten() {
+                with!(bus, bus => bus.tick());
+            }
+            next_tick = uptime_ms() + TICK_MS as u64;
+        }
+        if let Some(link) = &mut link {
+            for bus in buses.iter_mut().flatten() {
+                with!(bus, bus => bus.exchange(link));
+            }
         }
         match port {
             Ok(port) => {
                 if let Ok(msg) = port_recv_timeout(port, TICK_MS) {
                     match msg.tag {
+                        MSG_USB_WAKE => {}
+                        MSG_IRQ_NOTIFY => {
+                            for bus in buses.iter_mut().flatten() {
+                                if let Some(link) = &mut link {
+                                    with!(bus, bus => bus.exchange(link));
+                                }
+                                with!(bus, bus => bus.interrupt_done());
+                            }
+                        }
+                        MSG_USB_FRAMES => {
+                            let opened = open_link(&msg, port);
+                            let mut reply = IpcMessage::new(MSG_USB_FRAMES);
+                            reply.flags = opened.as_ref().err().map_or(0, |code| *code as u32);
+                            link = opened.ok().or(link);
+                            let _ = port_reply(&msg, &reply);
+                        }
                         MSG_SD_INFO | MSG_SD_READ | MSG_SD_WRITE | MSG_SD_FLUSH => {
                             use_disk(&msg, &mut buses);
                         }
@@ -106,6 +139,18 @@ fn delta_main() -> usize {
             Err(_) => sleep(TICK_MS),
         }
     }
+}
+
+/// Uses the memory of the network server.
+fn open_link(msg: &IpcMessage, port: usize) -> Result<Link> {
+    if process_user(msg.sender_pid as usize)? != 0 {
+        return Err(errno::EPERM);
+    }
+    let [a, b, c, d, e, f, g, h, address @ ..] =
+        *msg.payload().first_chunk::<14>().ok_or(errno::EINVAL)?;
+    let id = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let frames = frames::Shared::new(Shm::open(id as usize)?)?;
+    Ok(Link::new(frames, address, port))
 }
 
 fn use_disk(msg: &IpcMessage, buses: &mut [Option<AnyBus>]) {

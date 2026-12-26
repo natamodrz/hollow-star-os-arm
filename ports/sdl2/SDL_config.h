@@ -1,5 +1,5 @@
 /*
-  SDL_config.h for Hollow Star OS (x86 and x86_64), built with tools/delta-cc against
+  SDL_config.h for Hollow Star OS (x86, x86_64 and aarch64), built with tools/delta-cc against
   libdelta-posix. Part of the Hollow Star OS port of SDL2 (ports/sdl2), zlib license like SDL.
 
   Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
@@ -67,7 +67,7 @@
 #define HAVE_STRTOD 1
 #define HAVE_ATOI 1
 
-/* Hardware x87/SSE floating point and the libm of libdelta-posix. */
+/* Hardware floating point and the libm of libdelta-posix. */
 #define HAVE_ACOS 1
 #define HAVE_ACOSF 1
 #define HAVE_ASIN 1
