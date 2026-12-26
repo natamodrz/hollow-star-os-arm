@@ -426,15 +426,17 @@ Netbooki (GMA 950 i 3150) nie znają Vulkana, więc dotyczy to zwykłych kompute
 | **1** | Start jądra: PL011, pamięć (`W^X`), wyjątki, timer, 4 rdzenie | Autotest jądra w `qemu-system-aarch64 -M raspi3b`: wywłaszczanie, budzenie między rdzeniami, dziedziczenie priorytetu | ✅ QEMU |
 | **2** | Programy w EL0: `svc #0`, IPC, `Shm`, sygnały, `fork`, `init`, `drv-serial` dla PL011 | `selftest` i kontrole `init` jak na PC | ✅ QEMU |
 | **3** | Dysk: karta SD (EMMC), DeltaFS, `star>`; od razu też biblioteka C, Bash, BusyBox i htop | Plik zapisany w `star>` jest po restarcie; `./delta.sh smoke` do powłoki | ✅ QEMU |
-| **4** | Ekran (framebuffer z VideoCore), klawiatura i mysz USB (DWC2), pulpit | Zrzut ekranu z QEMU: okna, Dock, wpisany tekst | ⬜ |
+| **4** | Ekran (framebuffer z VideoCore), klawiatura i mysz USB (DWC2), pulpit | Zrzut ekranu z QEMU: okna, Dock, wpisany tekst | ✅ QEMU |
 | **5** | Dźwięk (PWM/HDMI), sieć USB, C++ i pozostałe porty (SDL, X11, Neverball) | `cxx-test`, `SdlTest` i pobranie pliku przez `wget` | ⬜ |
 | **6** | Test w `./delta.sh ci`, obraz karty SD, aktualizacje | `ARCH=aarch64 ./delta.sh ci`; obraz startuje w QEMU, potem na płytce | ⬜ |
 | **7** | Pożegnanie Decka | Lista tego, co jest tylko w Decku, i zgoda użytkownika na każdą rzecz osobno | ⬜ |
 
 **Etapy 1–3 (26 grudnia 2026):** działają w QEMU i sprawdza je `ARCH=aarch64 ./delta.sh smoke`: start na 4 rdzeniach, kontrole `init`, programy w Ruście i C (`PosixTest` w całości: `fork`, sygnały, potoki, wątki, zmienny przecinek), Bash, Guardian i plik na karcie, który jest po ponownym starcie. Opis budowy jest w [architecture.md](architecture.md). Obrazu, który startuje na prawdziwej płytce, jeszcze nie ma (etap 6): potrzebuje partycji FAT32 z firmware Raspberry Pi.
 
+**Etap 4 (26 grudnia 2026):** pulpit działa w QEMU w 1280x720: „1st Setup”, Dock, okna, Terminal z Bashem, Files i Settings. Klawiatura, mysz, tablet i pendrive (`/usb1`) działają przez nowy sterownik DWC2 w `drv-usb`. `Hello` z Decka uruchamia się wprost na procesorze. Po awarii jądra komunikat jest na ekranie. Zegar pojawi się z siecią (etap 5): płytka nie ma baterii, więc czas ustawia dopiero NTP. Bez niego pulpit nie pokazuje godziny.
+
 Po każdym etapie `./delta.sh check`, `unit` i `smoke` muszą przechodzić także na `x86` i `x86_64`.
 
-- **Do sprawdzenia na płytce:** QEMU nie pokaże błędów pamięci podręcznej (kod programu wczytany do pamięci, bufory DMA) ani prawdziwego czasu startu rdzeni. Etapy sprawdzone tylko w QEMU mają to w stanie.
-- **Programy z Decka:** te same `delta-abi` i `svc #0`, więc `.hsapp` z Decka powinny działać bez tłumaczenia. Różnice sprawdza etap 4.
+- **Do sprawdzenia na płytce:** QEMU nie pokaże błędów pamięci podręcznej (kod programu wczytany do pamięci, bufory DMA) ani prawdziwego czasu startu rdzeni. Klawiatury za szybkim hubem Raspberry Pi 3 używają tłumaczenia (split), którego QEMU nie ma. Etapy sprawdzone tylko w QEMU mają to w stanie.
+- **Programy z Decka:** te same `delta-abi` i `svc #0`, więc `.hsapp` z Decka powinny działać bez tłumaczenia. `Hello` sprawdzony w etapie 4.
 - **Gotowe, gdy:** Raspberry Pi 3 lub Zero 2 W startuje z karty SD do pulpitu z oknami, dźwiękiem i siecią, a Deck nie jest już do niczego potrzebny.

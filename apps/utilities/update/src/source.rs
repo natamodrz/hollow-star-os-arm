@@ -45,8 +45,9 @@ pub fn newer_than(current: Version, is_incomplete: bool) -> Version {
 }
 
 /// Whether the system is on a disk of its own, and not a live system.
+// TODO(TBA-26): there are no releases for ARM boards before stage 6.
 pub fn is_installed() -> bool {
-    fs::stat("/boot/hollow-star/installed").is_ok()
+    cfg!(not(target_arch = "aarch64")) && fs::stat("/boot/hollow-star/installed").is_ok()
 }
 
 /// Whether the app Hollow Star VM starts this system with a kernel of its own.

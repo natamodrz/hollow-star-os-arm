@@ -13,6 +13,9 @@ pub const NAME: &str = Raspi::NAME;
 /// What counts the time, for the start messages.
 pub const TIMER: &str = "BCM2837 interrupts ready; generic";
 
+/// How to turn off a computer that hangs, in Polish and English.
+pub const SWITCH_OFF: [&str; 2] = ["odłącz zasilanie", "unplug the power"];
+
 static MEMORY: IrqSpinLock<Option<BootInfo>> = IrqSpinLock::new(None);
 
 /// What the firmware tells the kernel. It gives no magic number, and the device tree is not needed.

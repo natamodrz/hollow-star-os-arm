@@ -25,9 +25,13 @@ TARGET_ARM="aarch64-unknown-none"
 # The kernel leaves the registers for floating point to the programs.
 TARGET_ARM_KERNEL="aarch64-unknown-none-softfloat"
 # Not for ARM boards: PC hardware, programs for Linux on x86_64, and what runs ARM64 programs there.
-PC_ONLY="board-pc drv-ata drv-ps2 drv-rtc drv-power drv-host linux linux-manager lin-compat linux-tool arm64-runner"
-# TODO(TBA-26): not ported yet (stages 4 and 5).
-ARM_LATER="drv-fb drv-audio drv-net drv-usb"
+PC_ONLY="board-pc drv-ata drv-power drv-host linux linux-manager lin-compat linux-tool arm64-runner"
+# TODO(TBA-26): not ported yet (stage 5).
+ARM_LATER="drv-audio drv-net"
+
+# Programs in the image of the kernel, which `desktop` and `terminal` contain. Those for lin-compat are
+# not among them.
+APPS="system files help notes settings setup login install disks tasks network fonts update packages sounds calculator player mines paint"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -100,7 +104,7 @@ program_dir() {
   echo "$PWD/target/$triple/release"
 }
 
-# So far without screen, sound, network and ports (TBA-26, stages 1 to 3).
+# So far without sound and network (TBA-26, stage 5).
 build_arm() {
   local flags=() profile=() packages line objcopy
   objcopy="$(find_objcopy)"
@@ -115,8 +119,8 @@ build_arm() {
   mkdir -p target
   export RUSTC_BOOTSTRAP=1 PROGRAM_DIR
   PROGRAM_DIR="$(program_dir aarch64)"
-  for packages in "drv-serial drv-sd vfsd netfs swapd pipes guardian selftest $(disk_apps aarch64 | cut -d' ' -f1 | grep -vx shell | tr '\n' ' ')" \
-    "shell" "init"; do
+  for packages in "drv-serial drv-sd drv-fb drv-ps2 drv-rtc drv-usb vfsd netfs swapd pipes guardian selftest $APPS $(disk_apps aarch64 | cut -d' ' -f1 | grep -vx shell | tr '\n' ' ')" \
+    "shell" "terminal init" "desktop"; do
     info "Building EL0 programs for aarch64: $packages"
     # shellcheck disable=SC2086
     cargo build --release "${flags[@]}" $(printf -- '--package %s ' $packages)
@@ -151,7 +155,7 @@ build_one() {
   PROGRAM_DIR="$(program_dir "$arch")"
 
   # Programs that contain other programs come after them.
-  for packages in "arm64-runner drv-serial drv-ata drv-fb drv-ps2 drv-rtc drv-power drv-audio drv-usb drv-net drv-sd vfsd netfs swapd pipes guardian linux lin-compat $(disk_apps | cut -d' ' -f1 | grep -vx shell | tr '\n' ' ')selftest system files help notes settings setup login install disks tasks network fonts update packages linux-tool sounds calculator player mines paint" \
+  for packages in "arm64-runner drv-serial drv-ata drv-fb drv-ps2 drv-rtc drv-power drv-audio drv-usb drv-net drv-sd vfsd netfs swapd pipes guardian linux lin-compat $(disk_apps | cut -d' ' -f1 | grep -vx shell | tr '\n' ' ')selftest $APPS linux-tool" \
     "shell" "terminal init" "desktop"; do
     info "Building Ring-3 programs for $arch: $packages"
     # shellcheck disable=SC2086
@@ -364,7 +368,7 @@ installer_files() {
 # X11 is Xwayland, which the Wayland server starts, with xeyes to try it.
 # CxxTest checks the C++ runtime of tools/delta-cxx (exceptions, RTTI, threads, std::filesystem).
 SYSTEM_PORTS="bash busybox htop sdl2 cxx-test x11"
-# TODO(TBA-26): the others need the screen and C++ on ARM boards (stages 4 and 5).
+# TODO(TBA-26): the others need C++ on ARM boards (stage 5).
 ARM_PORTS="bash busybox htop"
 
 # `<file>=<path>` of the ports in `$SYSTEM_PORTS` and those named in `$PORTS` for architecture
@@ -572,7 +576,9 @@ smoke_one() {
     # The board has its four cores, 1 GiB and a slot for the card.
     machine=(-M raspi3b)
     disk=(-drive "file=target/smoke-$arch.img,format=raw,if=sd")
-    hardware=("[sd]     Card 0")
+    disk+=(-drive "file=target/smoke-stick.img,format=raw,if=none,id=stick")
+    disk+=(-device usb-kbd -device usb-mouse -device usb-storage,drive=stick)
+    hardware+=("[sd]     Card 0")
   elif [ "$controller" = "ahci" ]; then
     disk+=(-device ich9-ahci,id=ahci -device ide-hd,drive=disk,bus=ahci.0)
     disk+=(-device ide-cd,drive=cd,bus=ahci.1)
@@ -765,17 +771,18 @@ guardian_files() {
   echo "$folder/smoke.hspkg=/user/smoke.hspkg"
 }
 
-# TODO(TBA-26): screen, input, sound and network come with stages 4 and 5.
+# TODO(TBA-26): sound and network come with stage 5.
 smoke_arm() {
   build_arm
   make_disk aarch64 target/smoke-aarch64.img
+  make_disk aarch64 target/smoke-stick.img --live
   smoke_one aarch64 card "Exit code 0;Read back: second line;POSIX OK;GUARDIAN OK;Developer mode: off;\[init]   Isolation, IPC, shared memory and cleanup OK;GNU bash, version 5;built by delta-cc;saved on a card;  pid parent" \
     "write /user/smoke.txt saved on a card" "run /system/apps/Hello.hsapp" "run /system/apps/HelloC.hsapp" \
     "run /system/apps/PosixTest.hsapp one two" "sudo echo GUARDIAN OK" "run /system/bin/guard" \
     "run /system/bin/bash --version" "run /system/apps/CcHello.hsapp" "cat /user/smoke.txt" "ps"
   # The card keeps the file when the board starts again.
   smoke_one aarch64 card "saved on a card" "cat /user/smoke.txt"
-  rm -f target/smoke-aarch64.img
+  rm -f target/smoke-aarch64.img target/smoke-stick.img
 }
 
 cmd_smoke() {

@@ -142,6 +142,7 @@ name = "drv-rtc"
 version = "0.7.171"
 dependencies = [
  "libdelta",
+ "libdelta-ui",
 ]
 
 [[package]]

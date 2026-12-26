@@ -6,7 +6,7 @@ use delta_abi::{
     NET_RTL8169, PCI_DEVICE, PORT_NO_WAIT, POWER_CMD_BUTTON, POWER_CMD_REBOOT, POWER_CMD_SHUTDOWN,
     PciDeviceInfo, ProcessInfo, SD_BOARD, SD_REALTEK, SD_STANDARD, SERVICE_FOR_CHILDREN,
     START_INFO_MAX, SWAP_INFO, SWAP_NEXT, SWAP_START, ScreenInfo, SdMmioInfo, SysCaps, SyscallId,
-    USB_EHCI, USB_OHCI, USB_UHCI, USB_XHCI, UartKind, UartMmioInfo, errno,
+    USB_BOARD, USB_EHCI, USB_OHCI, USB_UHCI, USB_XHCI, UartKind, UartMmioInfo, errno,
 };
 use hal_core::{Device, DeviceKind, PAGE_SIZE};
 
@@ -474,6 +474,13 @@ fn controller(me: Current, index: usize) -> Result<ControllerInfo, isize> {
         (DeviceKind::BoardCard(khz), Some((phys, bytes))) => {
             irq_num = khz;
             (SD_BOARD, proc::map_device(me, phys, bytes, Access::Device)?)
+        }
+        (DeviceKind::BoardUsb(memory), Some((phys, bytes))) => {
+            irq_num = memory;
+            (
+                USB_BOARD,
+                proc::map_device(me, phys, bytes, Access::Device)?,
+            )
         }
         (kind, Some((phys, bytes))) => {
             let kind = match kind {

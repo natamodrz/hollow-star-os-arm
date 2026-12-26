@@ -7,7 +7,7 @@ From an empty folder to a window on the desktop, a program on the system disk an
 
 ### 1. What a program is
 
-A program is an ELF file for `x86` (`i686`) or `x86_64` that runs in Ring 3. It has no standard
+A program is an ELF file for `x86` (`i686`), `x86_64` or `aarch64` (ARM boards) that runs in Ring 3. It has no standard
 library (`#![no_std]`); instead it uses:
 
 - `userland/libdelta`: system calls, messages between programs (ports), files (`libdelta::fs`),

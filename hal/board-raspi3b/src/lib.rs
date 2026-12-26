@@ -10,6 +10,7 @@ mod card;
 mod irq;
 mod mailbox;
 mod mmio;
+mod screen;
 mod timer;
 mod uart;
 
@@ -42,6 +43,10 @@ const UART0: usize = DEVICES + 0x20_1000;
 const UART0_IRQ: u8 = 57;
 const CARD: usize = DEVICES + 0x30_0000;
 const CARD_IRQ: u8 = 62;
+const USB: usize = DEVICES + 0x98_0000;
+const USB_IRQ: u8 = 9;
+/// Where devices that use memory themselves see it, without the cache of the graphics processor.
+const MEMORY_FOR_DEVICES: u32 = 0xC000_0000;
 
 const CORES: usize = 4;
 
@@ -91,6 +96,7 @@ impl Raspi {
         add(end, DEVICES as u64 - end, MemoryKind::Reserved);
         add(DEVICES as u64, DEVICES_SIZE, MemoryKind::DeviceMmio);
         add(LOCAL as u64, LOCAL_SIZE, MemoryKind::DeviceMmio);
+        info.framebuffer = screen::open();
         info
     }
 
@@ -98,6 +104,7 @@ impl Raspi {
         let mut console = Pl011::new();
         console.init();
         card::use_pins();
+        mailbox::power_usb();
         let (cpu_brand, cpu_brand_len) = processor();
         Self {
             console,
@@ -221,7 +228,7 @@ impl Board for Raspi {
         }
     }
 
-    // TODO(TBA-26): screen, USB and sound, stages 4 and 5.
+    // TODO(TBA-26): sound, stage 5.
     fn disk_controllers(&self) -> DeviceList {
         DeviceList::NONE
     }
@@ -231,7 +238,14 @@ impl Board for Raspi {
     }
 
     fn usb_controllers(&self) -> DeviceList {
-        DeviceList::NONE
+        let mut controllers = DeviceList::NONE;
+        controllers.add(Device {
+            kind: DeviceKind::BoardUsb(MEMORY_FOR_DEVICES),
+            ports: [PortRange::NONE; Device::PORTS],
+            memory: Some((USB as u64, PAGE_SIZE)),
+            irq: USB_IRQ,
+        });
+        controllers
     }
 
     fn network_controllers(&self) -> DeviceList {
@@ -250,13 +264,20 @@ impl Board for Raspi {
     }
 
     fn screen(&self) -> Option<Device> {
-        None
+        let screen = self.boot_info.framebuffer?;
+        Some(Device {
+            kind: DeviceKind::Screen(screen),
+            ports: [PortRange::NONE; Device::PORTS],
+            memory: Some((screen.addr, screen.bytes())),
+            irq: 0,
+        })
     }
 
     fn blitter(&self) -> Option<Device> {
         None
     }
 
+    /// Keyboards and mice are all connected with USB.
     fn input_devices(&self) -> DeviceList {
         DeviceList::NONE
     }

@@ -120,6 +120,8 @@ pub enum DeviceKind {
     /// The slot of a board that starts from a memory card, with the clock of its controller in kHz.
     /// It is always there, and its registers can only be used as whole 32-bit numbers.
     BoardCard(u32),
+    /// The USB controller of a board (DWC2), with the place where it sees memory.
+    BoardUsb(u32),
     /// A PCI device without a built-in driver, for drivers from `/system/Library/Extensions`.
     /// Memory: its first memory BAR. Ports: its first two port BARs.
     Pci(PciId),

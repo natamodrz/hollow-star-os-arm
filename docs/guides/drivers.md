@@ -79,7 +79,7 @@ Since 0.7.35 a driver for a **PCI device without a built-in driver** does not ne
 ```text
 /system/Library/Extensions/<Name>.dkex/
 ├── Info       name=<Name>, description=..., match=<vendor>:<product> or match=class:<cc><ss>
-├── exec       the driver (x86 or x86_64)
+├── exec       the driver (x86, x86_64 or aarch64)
 └── Signature  who made these two files (tools/sign.py)
 ```
 

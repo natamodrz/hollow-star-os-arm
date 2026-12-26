@@ -12,3 +12,6 @@ bench = false
 
 [dependencies]
 libdelta = { path = "../../userland/libdelta" }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+libdelta-ui = { path = "../../userland/libdelta-ui" }

@@ -5,7 +5,7 @@
   hspkg.py list <package.hspkg>
   hspkg.py verify <package.hspkg>
 
-The manifest has `key=value` lines: name, version, author, arch (any, x86, x86_64), description,
+The manifest has `key=value` lines: name, version, author, arch (any, x86, x86_64, aarch64), description,
 and any number of `needs=` and `permissions=`. `pack` adds a `file=<size> <sha256> <path>` line
 for each file. Paths must be below /user/apps/, /user/sounds/, /user/Fonts/,
 /system/Library/Extensions/ (drivers: <Name>.dkex/Info and <Name>.dkex/exec), /system/bin/
@@ -66,8 +66,8 @@ def pack(out, manifest_file, pairs):
         fail("name= must be letters, digits, '-', '_' or '.', at most 40")
     if not keys.get("version"):
         fail("version= is missing")
-    if keys.get("arch", "any") not in ("any", "x86", "x86_64"):
-        fail("arch= must be any, x86 or x86_64")
+    if keys.get("arch", "any") not in ("any", "x86", "x86_64", "aarch64"):
+        fail("arch= must be any, x86, x86_64 or aarch64")
     # The files of an update are signed together, with the list of their digests.
     seed = None if PLACES == ("/system/",) else sign.read_key()
     files = []

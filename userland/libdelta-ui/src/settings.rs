@@ -187,12 +187,14 @@ fn civil_from_days(z: i64) -> (i32, u8, u8) {
     ((y + i64::from(m <= 2)) as i32, m as u8, d as u8)
 }
 
-fn clock_to_unix(c: ClockPacket) -> i64 {
+/// Seconds since 1970.
+pub fn clock_to_unix(c: ClockPacket) -> i64 {
     let days = days_from_civil(i32::from(c.year), c.month.max(1), c.day.max(1));
     days * 86_400 + i64::from(c.hour) * 3600 + i64::from(c.minute) * 60 + i64::from(c.second)
 }
 
-fn unix_to_clock(unix: i64) -> ClockPacket {
+/// Date and time of `unix` seconds since 1970.
+pub fn unix_to_clock(unix: i64) -> ClockPacket {
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);

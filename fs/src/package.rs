@@ -217,7 +217,7 @@ impl<'a> Package<'a> {
             "any" => {}
             wanted if wanted == arch => {}
             "x86" if arch == "x86_64" => {}
-            "x86" | "x86_64" => return Err(Error::WrongArch),
+            "x86" | "x86_64" | "aarch64" => return Err(Error::WrongArch),
             _ => return Err(Error::Manifest("arch")),
         }
         if self.values("needs").any(|need| !valid_name(need)) {
@@ -473,6 +473,15 @@ mod tests {
         let other = Package::parse(&other).unwrap();
         assert_eq!(other.check("x86"), Err(Error::WrongArch));
         assert_eq!(other.check("x86_64"), Ok(()));
+        assert_eq!(other.check("aarch64"), Err(Error::WrongArch));
+
+        let arm = pack(
+            "name=a\nversion=1\narch=aarch64\n",
+            &[("/user/apps/A", b"a")],
+        );
+        let arm = Package::parse(&arm).unwrap();
+        assert_eq!(arm.check("x86_64"), Err(Error::WrongArch));
+        assert_eq!(arm.check("aarch64"), Ok(()));
 
         let unnamed = pack("name=../a\nversion=1\n", &[("/user/apps/A", b"a")]);
         let unnamed = Package::parse(&unnamed).unwrap();

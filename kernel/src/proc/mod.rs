@@ -1573,8 +1573,8 @@ pub fn map_device(me: Current, phys: u64, bytes: usize, access: Access) -> Resul
 /// it is mapped. Never freed, because the device may use it after the driver died.
 pub fn allocate_dma(me: Current) -> Result<(usize, usize), isize> {
     use DeviceKind::{
-        Ac97, Ahci, Atheros, AtherosFast, CardReader, E100, E1000, Ehci, Hda, Igb, Ohci, Pci,
-        RealtekReader, Rtl8139, Rtl8169, Uhci, Xhci,
+        Ac97, Ahci, Atheros, AtherosFast, BoardUsb, CardReader, E100, E1000, Ehci, Hda, Igb, Ohci,
+        Pci, RealtekReader, Rtl8139, Rtl8169, Uhci, Xhci,
     };
     let uses_memory = |device: &Device| {
         matches!(
@@ -1594,19 +1594,22 @@ pub fn allocate_dma(me: Current) -> Result<(usize, usize), isize> {
                 | AtherosFast
                 | CardReader
                 | RealtekReader
+                | BoardUsb(_)
                 | Pci(_)
         ) || device.kind == DeviceKind::Ide && device.ports[2] != PortRange::NONE
     };
     if !devices(me.pid).iter().any(uses_memory) {
         return Err(errno::EPERM);
     }
-    // Sound controllers may read the memory without asking the caches of the CPUs.
-    let sound = |device: &Device| matches!(device.kind, Ac97 | Hda);
-    let uncached = devices(me.pid).iter().any(sound);
-    let access = if uncached {
-        Access::Device
-    } else {
-        Access::ReadWrite
+    // Sound controllers may read the memory without asking the caches of the CPUs, as all devices
+    // of ARM boards do.
+    let past_caches = |device: &Device| matches!(device.kind, Ac97 | Hda | BoardUsb(_));
+    let uncached = devices(me.pid).iter().any(past_caches);
+    let access = match uncached {
+        // Programs may copy to it in any way, which registers would not take on ARM.
+        true if cfg!(target_arch = "aarch64") => Access::Screen,
+        true => Access::Device,
+        false => Access::ReadWrite,
     };
     let address = me
         .space

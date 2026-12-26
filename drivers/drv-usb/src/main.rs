@@ -11,16 +11,24 @@ mod host;
 mod input;
 mod ohci;
 mod storage;
-mod uhci;
 mod xhci;
+
+/// The controller that only PCs have.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[path = "uhci.rs"]
+mod own;
+/// The controller that only ARM boards have.
+#[cfg(target_arch = "aarch64")]
+#[path = "dwc2.rs"]
+mod own;
 
 use bus::Bus;
 use core::fmt::{self, Write};
 
 use ehci::Ehci;
 use libdelta::delta_abi::{
-    IpcMessage, KbdDiagPacket, MSG_KBD_ACK, MSG_SD_ACK, MSG_SD_FLUSH, MSG_SD_INFO, MSG_SD_READ,
-    MSG_SD_WRITE, SVC_USB, SdIoPacket, USB_EHCI, USB_OHCI, USB_UHCI, USB_XHCI, errno, pack_msg,
+    ControllerInfo, IpcMessage, KbdDiagPacket, MSG_KBD_ACK, MSG_SD_ACK, MSG_SD_FLUSH, MSG_SD_INFO,
+    MSG_SD_READ, MSG_SD_WRITE, SVC_USB, SdIoPacket, USB_EHCI, USB_OHCI, USB_XHCI, errno, pack_msg,
     unpack_msg,
 };
 use libdelta::{
@@ -29,7 +37,7 @@ use libdelta::{
 };
 use libdelta_ui::Text;
 use ohci::Ohci;
-use uhci::Uhci;
+use own::Own;
 use xhci::Xhci;
 
 const MAX_BUSES: usize = 8;
@@ -40,7 +48,7 @@ const TICK_MS: usize = 10;
     reason = "there are only a few and no heap"
 )]
 enum AnyBus {
-    Uhci(Bus<Uhci>),
+    Own(Bus<Own>),
     Ohci(Bus<Ohci>),
     Ehci(Bus<Ehci>),
     Xhci(Bus<Xhci>),
@@ -50,7 +58,7 @@ enum AnyBus {
 macro_rules! with {
     ($bus:expr, $name:ident => $action:expr) => {
         match $bus {
-            AnyBus::Uhci($name) => $action,
+            AnyBus::Own($name) => $action,
             AnyBus::Ohci($name) => $action,
             AnyBus::Ehci($name) => $action,
             AnyBus::Xhci($name) => $action,
@@ -67,7 +75,7 @@ fn delta_main() -> usize {
     // All memory is allocated first, because `init` compares free memory.
     let mut free = buses.iter_mut();
     for controller in controllers() {
-        match open(controller.kind, controller.virt_base) {
+        match open(&controller) {
             Ok(None) => {}
             Ok(opened) => {
                 if let Some(bus) = free.next() {
@@ -141,7 +149,7 @@ fn answer(msg: &IpcMessage, buses: &[Option<AnyBus>]) {
         };
         for bus in buses.iter().flatten() {
             match bus {
-                AnyBus::Uhci(bus) => bus.describe("UHCI", &mut line),
+                AnyBus::Own(bus) => bus.describe(own::NAME, &mut line),
                 AnyBus::Ohci(bus) => bus.describe("OHCI", &mut line),
                 AnyBus::Ehci(bus) => bus.describe("EHCI", &mut line),
                 AnyBus::Xhci(bus) => bus.describe("xHCI", &mut line),
@@ -154,9 +162,10 @@ fn answer(msg: &IpcMessage, buses: &[Option<AnyBus>]) {
     let _ = port_reply(msg, &pack_msg(MSG_KBD_ACK, &reply));
 }
 
-fn open(kind: u32, registers: usize) -> Result<Option<AnyBus>> {
-    Ok(Some(match kind {
-        USB_UHCI => AnyBus::Uhci(Bus::new(Uhci::open(registers)?)),
+fn open(controller: &ControllerInfo) -> Result<Option<AnyBus>> {
+    let registers = controller.virt_base;
+    Ok(Some(match controller.kind {
+        own::KIND => AnyBus::Own(Bus::new(Own::open(controller)?)),
         USB_OHCI => AnyBus::Ohci(Bus::new(Ohci::open(registers)?)),
         USB_EHCI => AnyBus::Ehci(Bus::new(Ehci::open(registers)?)),
         USB_XHCI => AnyBus::Xhci(Bus::new(Xhci::open(registers)?)),

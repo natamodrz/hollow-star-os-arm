@@ -2,11 +2,15 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use libdelta::delta_abi::{DmaPageInfo, errno};
+use libdelta::delta_abi::{ControllerInfo, DmaPageInfo, USB_UHCI, errno};
 use libdelta::io::Ports;
 use libdelta::{Result, dma_page, sleep};
 
 use crate::host::{Endpoint, Host, MAX_PACKET, Port, SLOTS, Speed, Token, wait};
+
+pub const KIND: u32 = USB_UHCI;
+pub const NAME: &str = "UHCI";
+pub type Own = Uhci;
 
 // Registers.
 const COMMAND: u16 = 0x00;
@@ -44,10 +48,10 @@ pub struct Uhci {
 }
 
 impl Uhci {
-    pub fn open(ports: usize) -> Result<Self> {
+    pub fn open(controller: &ControllerInfo) -> Result<Self> {
         let (frames, page) = (dma_page()?, dma_page()?);
         let host = Self {
-            io: Ports(ports as u16),
+            io: Ports(controller.virt_base as u16),
             page,
         };
         host.io.write_16(COMMAND, RESET);

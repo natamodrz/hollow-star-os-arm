@@ -8,6 +8,7 @@
 mod engine;
 mod flip;
 mod gma;
+#[cfg_attr(target_arch = "aarch64", path = "fixed.rs")]
 mod mode;
 mod render;
 

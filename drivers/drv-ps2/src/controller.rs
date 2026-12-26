@@ -61,6 +61,8 @@ pub enum Device {
 }
 
 impl Controller {
+    pub const EXISTS: bool = true;
+
     /// Enables both devices and returns the pointer, if there is one.
     pub fn start(&self) -> Option<Device> {
         if read(STATUS) == NO_DEVICE {

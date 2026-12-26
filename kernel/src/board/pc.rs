@@ -13,6 +13,9 @@ pub const NAME: &str = PcBoard::NAME;
 /// What counts the time, for the start messages.
 pub const TIMER: &str = "PIC remapped (0x20..0x2F); PIT";
 
+/// How to turn off a computer that hangs, in Polish and English.
+pub const SWITCH_OFF: [&str; 2] = ["przytrzymaj przycisk zasilania", "hold the power button"];
+
 /// Several CPUs may change IRQ masks at the same time.
 static IRQ_MASKS: IrqSpinLock<()> = IrqSpinLock::new(());
 

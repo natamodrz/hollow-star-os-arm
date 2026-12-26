@@ -79,6 +79,9 @@ The architecture is in `kernel/src/arch/aarch64`, and everything about the board
 - **Interrupts:** line 0 is the timer of core 0 (CNTP), lines 1 to 63 are those of the BCM2837. Messages between cores are its mailboxes, and a stop after a panic is an FIQ.
 - **Floating point:** the kernel is built for `aarch64-unknown-none-softfloat`, so it never touches the registers of programs. `FpuState` also keeps `TPIDR_EL0`.
 - **Drivers:** `drv-serial` knows the PL011, and `drv-sd` the slot of the board (`SD_BOARD`), whose card is disk 0 of `svc.blk`. Drivers for PCI and I/O ports are not built.
+- **Screen:** `hal/board-raspi3b` asks the firmware for pixels (`screen.rs`) in the size of the connected screen, or 1280x720, and hands them on like a bootloader of a PC. So `drv-fb`, the desktop and the message after a panic need nothing of their own.
+- **Input:** `drv-usb` has a driver for the DWC2 (`dwc2.rs`, `USB_BOARD`), with a channel for each source and translation for slow devices behind a fast hub. `drv-ps2` is only the input server there. Memory for the controller is not cached.
+- **Clock:** the boards have none with a battery. `drv-rtc` counts from the time that NTP sets (`counted.rs`); before that, the desktop shows no clock.
 - **Build and test:** `ARCH=aarch64 ./delta.sh build|check|smoke`. `ARCH=all` still means the two kinds of PCs.
 
 QEMU does not show missing cache maintenance, the real start of the cores, or the timing of the card. These need a test on a board.

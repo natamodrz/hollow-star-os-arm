@@ -17,6 +17,8 @@ pub const EXISTS: isize = -17;
 pub const NO_SPACE: isize = -28;
 pub const ARCH: &str = if cfg!(target_arch = "x86_64") {
     "x86_64"
+} else if cfg!(target_arch = "aarch64") {
+    "aarch64"
 } else {
     "x86"
 };

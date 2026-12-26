@@ -130,14 +130,12 @@ impl Page {
 
     fn fill(&mut self, info: &PanicInfo<'_>) {
         self.begin("Hollow Star OS had to stop");
+        let [polish, english] = crate::board::SWITCH_OFF;
         let _ = writeln!(
             self,
-            "System musiał się zatrzymać. Zrób zdjęcie tego ekranu i przytrzymaj przycisk zasilania."
+            "System musiał się zatrzymać. Zrób zdjęcie tego ekranu i {polish}."
         );
-        let _ = writeln!(
-            self,
-            "Take a photo of this screen, then hold the power button."
-        );
+        let _ = writeln!(self, "Take a photo of this screen, then {english}.");
         (self.color, self.y) = (TEXT, self.y + LINE);
         let _ = writeln!(
             self,

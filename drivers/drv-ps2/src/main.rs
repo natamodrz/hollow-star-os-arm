@@ -3,8 +3,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 //! Input server (`svc.kbd`) for keyboards, mice and touchpads on the PS/2 controller. Most BIOSes
-//! also present USB keyboards and mice this way. Runs in Ring 3.
+//! also present USB keyboards and mice this way. On ARM boards, it only has what the USB driver
+//! brings. Runs in Ring 3.
 
+#[cfg_attr(target_arch = "aarch64", path = "none.rs")]
 mod controller;
 mod keyboard;
 mod pointer;
@@ -73,17 +75,19 @@ fn serve() -> Result<()> {
     let device = controller.start();
     let mut keyboard = Keyboard::default();
     let mut pointer = Pointer::new(device);
-    println!(
-        "[input]  PS/2 keyboard{}",
-        match device {
-            Some(Device::Touchpad) => " and Synaptics touchpad",
-            Some(Device::Mouse(_)) => " and pointer",
-            None => "",
-        }
-    );
     let mut usb_driver = None;
-    irq_bind(port, KEYBOARD_IRQ)?;
-    irq_bind(port, POINTER_IRQ)?;
+    if Controller::EXISTS {
+        println!(
+            "[input]  PS/2 keyboard{}",
+            match device {
+                Some(Device::Touchpad) => " and Synaptics touchpad",
+                Some(Device::Mouse(_)) => " and pointer",
+                None => "",
+            }
+        );
+        irq_bind(port, KEYBOARD_IRQ)?;
+        irq_bind(port, POINTER_IRQ)?;
+    }
 
     loop {
         let msg = if pointer.waits() {

@@ -1713,6 +1713,9 @@ pub const SD_REALTEK: u32 = 17;
 /// The slot of an ARM board, whose card is the system disk. As [`SD_STANDARD`], but registers are
 /// whole 32-bit numbers, and `irq_num` is the clock of the controller in kHz.
 pub const SD_BOARD: u32 = 18;
+/// The USB controller of an ARM board (DWC2). `irq_num` is where it sees memory: this number is
+/// added to physical addresses.
+pub const USB_BOARD: u32 = 19;
 
 /// Audio controller MMIO capability returned to `drv-audio`.
 #[repr(C)]
