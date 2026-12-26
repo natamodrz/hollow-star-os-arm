@@ -1,13 +1,18 @@
 /* Non-local jumps of the C library of Hollow Star OS (libdelta-posix). Saves the registers that
  * a call keeps: rbx, rbp, r12-r15, rsp and the return address on x86_64; ebx, esi, edi, ebp,
- * esp and the return address on x86. */
+ * esp and the return address on x86; x19-x30, sp and d8-d15 on aarch64. */
 #ifndef _SETJMP_H
 #define _SETJMP_H
 #ifdef __cplusplus
 extern "C" {
 #endif
+#ifdef __aarch64__
+typedef unsigned long jmp_buf[21];
+typedef unsigned long sigjmp_buf[22];
+#else
 typedef unsigned long jmp_buf[8];
 typedef unsigned long sigjmp_buf[9];
+#endif
 int setjmp(jmp_buf env) __attribute__((returns_twice));
 void longjmp(jmp_buf env, int value) __attribute__((noreturn));
 int _setjmp(jmp_buf env) __attribute__((returns_twice));

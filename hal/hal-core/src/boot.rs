@@ -16,6 +16,7 @@ pub enum BootProtocol {
     Multiboot1,
     Multiboot2,
     Uefi,
+    RaspberryPi,
 }
 
 impl BootProtocol {
@@ -25,6 +26,7 @@ impl BootProtocol {
             Self::Multiboot1 => "Multiboot1",
             Self::Multiboot2 => "Multiboot2",
             Self::Uefi => "UEFI",
+            Self::RaspberryPi => "Raspberry Pi firmware",
         }
     }
 }
@@ -137,7 +139,8 @@ impl BootInfo {
         core::str::from_utf8(&self.cmdline[..len]).unwrap_or("")
     }
 
-    fn push_region(&mut self, region: MemoryRegion) {
+    /// Adds a region, unless it is empty or there are too many.
+    pub fn add_region(&mut self, region: MemoryRegion) {
         if region.size == 0 || self.region_count >= MAX_MEMORY_REGIONS {
             return;
         }
@@ -234,12 +237,12 @@ impl BootInfo {
                 }
 
                 if info.region_count == 0 && info.mem_upper_kb > 0 {
-                    info.push_region(MemoryRegion {
+                    info.add_region(MemoryRegion {
                         base: PhysAddr(0),
                         size: u64::from(info.mem_lower_kb) * 1024,
                         kind: MemoryKind::UsableRam,
                     });
-                    info.push_region(MemoryRegion {
+                    info.add_region(MemoryRegion {
                         base: PhysAddr(0x0010_0000),
                         size: u64::from(info.mem_upper_kb) * 1024,
                         kind: MemoryKind::UsableRam,
@@ -306,7 +309,7 @@ impl BootInfo {
                                     read_u64(tag, pos + 8),
                                     read_u32(tag, pos + 16),
                                 ) {
-                                    info.push_region(MemoryRegion {
+                                    info.add_region(MemoryRegion {
                                         base: PhysAddr(base),
                                         size: len,
                                         kind: map_e820_kind(kind),
@@ -360,7 +363,7 @@ fn parse_multiboot1_mmap(mmap: &[u8], info: &mut BootInfo) {
             read_u64(mmap, off + 12),
             read_u32(mmap, off + 20),
         ) {
-            info.push_region(MemoryRegion {
+            info.add_region(MemoryRegion {
                 base: PhysAddr(base),
                 size: len,
                 kind: map_e820_kind(kind),

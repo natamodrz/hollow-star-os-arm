@@ -8,6 +8,7 @@
 pub mod fs;
 pub mod guardian;
 pub mod host3d;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod io;
 pub mod net;
 mod new_file;
@@ -48,6 +49,12 @@ pub unsafe fn syscall(id: SyscallId, args: [usize; 4]) -> Result<usize> {
     unsafe {
         asm!("int 0x80", inout("eax") id as usize => result, in("ebx") args[0], in("ecx") args[1],
              in("edx") args[2], in("edi") args[3], options(nostack));
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!("svc #0", in("x8") id as usize, inout("x0") args[0] => result, in("x1") args[1],
+             in("x2") args[2], in("x3") args[3], options(nostack));
     }
     if result < 0 {
         Err(result)
@@ -385,6 +392,7 @@ pub fn uptime_ms() -> u64 {
 /// programs, which never take exactly the same time, and the random numbers of the processor
 /// where it has them (not on the oldest netbooks). Hash them before use, as each one alone has
 /// only a few unpredictable bits.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub fn entropy(out: &mut [u64]) {
     #[cfg(target_arch = "x86")]
     use core::arch::x86::{__cpuid, _rdrand32_step, _rdtsc};
@@ -415,6 +423,33 @@ pub fn entropy(out: &mut [u64]) {
             value ^= unsafe { hardware() };
         }
         *slot = value;
+    }
+}
+
+/// Fills `out` with unpredictable numbers for keys: the time in counts of the processor around
+/// switches to other programs, which never take exactly the same time. Hash them before use, as each
+/// one alone has only a few unpredictable bits.
+// TODO(TBA-26): the board has a generator of random numbers, which a driver could read (stage 5).
+#[cfg(target_arch = "aarch64")]
+pub fn entropy(out: &mut [u64]) {
+    fn counter() -> u64 {
+        let value;
+        // SAFETY: the kernel lets programs read the counter, which changes nothing.
+        unsafe {
+            asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack));
+        }
+        value
+    }
+
+    // It counts slower than a processor, so each number takes several switches.
+    const SWITCHES: u32 = 8;
+    for slot in out {
+        *slot = (0..SWITCHES).fold(uptime_ms(), |mixed, _| {
+            let before = counter();
+            yield_now();
+            let after = counter();
+            mixed.rotate_left(7) ^ after ^ (after.wrapping_sub(before) << 32)
+        });
     }
 }
 
@@ -946,7 +981,10 @@ mod start {
         ".global _start",
         "_start:",
         // The kernel starts programs with a 16-byte aligned stack.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         "call {main}",
+        #[cfg(target_arch = "aarch64")]
+        "bl {main}",
         main = sym main,
     );
 

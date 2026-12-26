@@ -8,6 +8,7 @@ members = [
     "kernel/elf-core",
     "hal/hal-core",
     "hal/board-pc",
+    "hal/board-raspi3b",
     "drivers/drv-ata",
     "drivers/drv-fb",
     "drivers/drv-ps2",

@@ -19,6 +19,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "board-raspi3b"
+version = "0.7.171"
+dependencies = [
+ "hal-core",
+]
+
+[[package]]
 name = "bounce"
 version = "0.7.171"
 dependencies = [
@@ -283,6 +290,7 @@ name = "kernel"
 version = "0.7.171"
 dependencies = [
  "board-pc",
+ "board-raspi3b",
  "delta-abi",
  "elf-core",
  "hal-core",

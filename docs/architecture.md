@@ -2,10 +2,11 @@
 
 ## 1. Vision & Core Principles
 
-**Hollow Star OS** (Standard Edition) brings the **Delta Microkernel**, **BeOS-inspired preemptive multitasking**, **DeltaFS WAL**, and **`.hsapp` application ecosystem** from `hollow-star-os-deck` to **netbooks and older PCs** across two first-class CPU architectures:
+**Hollow Star OS** (Standard Edition) brings the **Delta Microkernel**, **BeOS-inspired preemptive multitasking**, **DeltaFS WAL**, and **`.hsapp` application ecosystem** from `hollow-star-os-deck` to **netbooks and older PCs** across two first-class CPU architectures, with a third one in progress:
 
 1. **`x86` (32-bit IA-32 / `i686`):** Intel Atom N270/N280/N450 (32-bit mode), Celeron M, Pentium M, VIA C7, Eee PC / Aspire One class (`256 MiB – 2 GiB` RAM, Legacy BIOS Multiboot1/Multiboot2 and IA-32 UEFI).
 2. **`x86_64` (64-bit AMD64):** Atom N450/N550/D525, Core 2 Duo, early Core i3/i5 (`512 MiB – 8+ GiB` RAM, Legacy BIOS Multiboot2 and x86_64 UEFI).
+3. **`aarch64` (64-bit ARM, in progress):** Raspberry Pi 3 and Zero 2 W. The same system, not a copy of it; stages in TBA-26 of [features_tba.md](features_tba.md).
 
 ### Key Architectural Pillars
 - **Minimal Trusted Computing Base (`kernel/`, Ring 0):**
@@ -68,6 +69,20 @@
 
 Everything a program can use lies below 2 GiB, so an address returned by a system call is never negative, which would mean an error. `kernel/build.rs` gives the kernel's address to the shared linker script `hal/board-pc/linker.ld`.
 
+### ARM64 Boards (`aarch64`, TBA-26)
+The architecture is in `kernel/src/arch/aarch64`, and everything about the board in `hal/board-raspi3b`. `kernel/src/arch/mod.rs` and `kernel/src/board/` choose between it and PCs, and the rest of the kernel is the same code.
+
+- **Start:** the firmware loads `target/kernel8.img` at physical `0x8_0000`. `boot.rs` goes from EL3 or EL2 down to EL1, clears `.bss`, builds the first page tables and jumps to `kernel_main(0, device tree)`. The other cores wait in the spin table of the firmware until `arch::ap_boot` gives them an address.
+- **Address space:** programs have `TTBR0` with the same ranges as on PCs. The kernel has `TTBR1`: physical memory at `0xFFFF_8000_0000_0000`, its image at `0xFFFF_FFFF_8000_0000`. 4 KiB pages in 4 levels, `W^X`, and neither side can execute pages of the other.
+- **Page table entries** have their own bits (`mmu::entry`), and `paging.rs` works with names for them. ARM does not set "used" by itself: the first use is a fault that `mark_used` answers. New code needs `arch::code_written`, because the caches for data and instructions are separate.
+- **Exceptions** get the numbers of PCs (`13` for a forbidden instruction, `14` for a page), so that `fault.rs`, `init` and programs need no other cases.
+- **Interrupts:** line 0 is the timer of core 0 (CNTP), lines 1 to 63 are those of the BCM2837. Messages between cores are its mailboxes, and a stop after a panic is an FIQ.
+- **Floating point:** the kernel is built for `aarch64-unknown-none-softfloat`, so it never touches the registers of programs. `FpuState` also keeps `TPIDR_EL0`.
+- **Drivers:** `drv-serial` knows the PL011, and `drv-sd` the slot of the board (`SD_BOARD`), whose card is disk 0 of `svc.blk`. Drivers for PCI and I/O ports are not built.
+- **Build and test:** `ARCH=aarch64 ./delta.sh build|check|smoke`. `ARCH=all` still means the two kinds of PCs.
+
+QEMU does not show missing cache maintenance, the real start of the cores, or the timing of the card. These need a test on a board.
+
 ### Boot Entry Contract (`_start32` at physical `0x0010_0000`)
 - Both `x86` (`i686`) and `x86_64` kernels embed **both Multiboot1 (`0x1BADB002`) and Multiboot2 (`0xE85250D6`)** headers inside `.multiboot` at the start of the `0x0010_0000` (1 MiB) load image:
   - **`x86` (`i686`):** Bootloader enters `_start32` in 32-bit Protected Mode -> clears `.bss` -> sets 16-byte aligned kernel stack -> passes `(boot_magic, boot_info_addr)` to `kernel_main`.
@@ -94,12 +109,13 @@ Everything a program can use lies below 2 GiB, so an address returned by a syste
 
 ### System Calls (Active from M4)
 
-Programs use `INT 0x80`. A negative result is an error code.
+Programs use `INT 0x80`, and `svc #0` on `aarch64`. A negative result is an error code.
 
 | | Number and result | Arguments |
 | :--- | :--- | :--- |
 | `x86` | `eax` | `ebx`, `ecx`, `edx`, `edi` |
 | `x86_64` | `rax` | `rdi`, `rsi`, `rdx`, `r10` |
+| `aarch64` | `x8`, result in `x0` | `x0`, `x1`, `x2`, `x3` |
 
 - The kernel checks every address a program passes against that program's page tables.
 - Calls for hardware no driver has been granted return `EPERM`.

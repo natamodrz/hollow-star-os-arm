@@ -515,7 +515,7 @@ fn activate(switch: Switch) {
         arch::fpu::restore(FPU_STATES[switch.to].0.get());
     }
     let [old, new] = [from, to].map(|t| t.foreign.lock().thread_pointer);
-    if old != new {
+    if old != new && !arch::STATE_HAS_THREAD_POINTER {
         arch::set_thread_pointer(new);
     }
     let space = to.space.load(Ordering::Relaxed);

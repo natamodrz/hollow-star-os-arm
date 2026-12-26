@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds BusyBox 1.37.0 for Hollow Star OS with tools/delta-cc.
 #
-#   ports/busybox/build.sh [x86_64|x86] [--pack]
+#   ports/busybox/build.sh [x86_64|x86|aarch64] [--pack]
 #
 # The sources are downloaded once to target/ports/downloads (checked with SHA-256) and built in
 # target/ports/busybox-<arch>/. The program is target/ports/busybox-<arch>/busybox; it goes to

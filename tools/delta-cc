@@ -3,14 +3,15 @@
 
   tools/delta-cc [clang options] files...          x86_64 (default)
   DELTA_ARCH=x86 tools/delta-cc ...                32-bit x86
+  DELTA_ARCH=aarch64 tools/delta-cc ...            64-bit ARM
 
 It behaves like `cc`: with -c, -S or -E it only compiles; with -r it joins objects into one;
 otherwise it also links a static
 program for /system/apps/<Name>.hsapp/exec with libc.a from tools/delta-sysroot.sh (built on first
 use). `-lm`, `-lpthread` and similar find empty libraries (math and pthread live in libc.a).
-Hardware x87/SSE floating point is enabled.
+Hardware floating point is enabled.
 
-Environment: DELTA_ARCH (x86_64 or x86), DELTA_HOST_CC (clang to use), DELTA_CC_VERBOSE=1.
+Environment: DELTA_ARCH (x86_64, x86 or aarch64), DELTA_HOST_CC (clang to use), DELTA_CC_VERBOSE=1.
 """
 
 import os
@@ -23,10 +24,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARCH = os.environ.get("DELTA_ARCH", "x86_64")
 if ARCH in ("i686", "i386"):
     ARCH = "x86"
-if ARCH not in ("x86", "x86_64"):
-    sys.exit("delta-cc: DELTA_ARCH must be x86 or x86_64")
-TARGET = (["--target=x86_64-unknown-none-elf", "-mno-red-zone"] if ARCH == "x86_64"
-          else ["--target=i686-unknown-none-elf", "-march=i686"])
+if ARCH == "arm64":
+    ARCH = "aarch64"
+TARGETS = {
+    "x86_64": ["--target=x86_64-unknown-none-elf", "-mno-red-zone"],
+    "x86": ["--target=i686-unknown-none-elf", "-march=i686"],
+    "aarch64": ["--target=aarch64-unknown-none-elf", "-march=armv8-a"],
+}
+if ARCH not in TARGETS:
+    sys.exit("delta-cc: DELTA_ARCH must be x86_64, x86 or aarch64")
+TARGET = TARGETS[ARCH]
 SYSROOT = os.path.join(ROOT, "target", "delta-sysroot", ARCH)
 FLAGS = ["-ffreestanding", "-nostdlibinc", "-fPIE", "-femulated-tls",
          "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-ffunction-sections",
@@ -61,7 +68,7 @@ def main(args):
         print(f"delta-cc for Hollow Star OS ({ARCH}), using:")
         return run([os.environ.get("DELTA_HOST_CC", "clang"), "--version"])
     if "-dumpmachine" in args:
-        print("x86_64-hollowstar-delta" if ARCH == "x86_64" else "i686-hollowstar-delta")
+        print({"x86": "i686"}.get(ARCH, ARCH) + "-hollowstar-delta")
         return 0
     ensure_sysroot()
     cc = [os.environ.get("DELTA_HOST_CC", "clang"), *TARGET, *FLAGS,

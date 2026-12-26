@@ -230,6 +230,12 @@ fn settings(device: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn processor(_leaf: u32, _subleaf: u32) {
+    println!("This processor has no CPUID");
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn processor(leaf: u32, subleaf: u32) {
     #[cfg(target_arch = "x86")]
     use core::arch::x86::__cpuid_count;

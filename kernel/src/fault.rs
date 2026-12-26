@@ -1,4 +1,5 @@
-//! CPU exceptions: a faulting program is stopped, a faulting kernel panics.
+//! CPU exceptions: a faulting program is stopped, a faulting kernel panics. They have the numbers
+//! that PCs give them, on all architectures.
 
 use core::fmt::Write;
 
@@ -9,14 +10,14 @@ use crate::{arch, board, proc, swap};
 /// Exit code of a process stopped by exception `n` is `FAULT_EXIT_CODE + n`.
 const FAULT_EXIT_CODE: usize = 128;
 
-const PAGE_FAULT: usize = 14;
+pub const PAGE_FAULT: usize = 14;
 /// Bits of the error code of a page fault.
-const FAULT_PRESENT: usize = 1;
-const FAULT_WRITE: usize = 2;
+pub const PRESENT: usize = 1;
+pub const WRITE: usize = 2;
 
-const NMI: usize = 2;
+pub const NMI: usize = 2;
 const DOUBLE_FAULT: usize = 8;
-const MACHINE_CHECK: usize = 18;
+pub const MACHINE_CHECK: usize = 18;
 
 pub struct Fault {
     pub vector: usize,
@@ -30,9 +31,9 @@ pub struct Fault {
 
 /// Returns if the program can go on: the page was not in memory yet.
 pub fn handle(fault: Fault) {
-    if fault.user && fault.vector == PAGE_FAULT && fault.error & FAULT_PRESENT == 0 {
+    if fault.user && fault.vector == PAGE_FAULT && fault.error & PRESENT == 0 {
         arch::enable_irqs();
-        if swap::fault(fault.address, fault.error & FAULT_WRITE != 0) {
+        if swap::fault(fault.address, fault.error & WRITE != 0) {
             return;
         }
     }

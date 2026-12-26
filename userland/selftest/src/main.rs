@@ -16,7 +16,7 @@ include!("jobs.rs");
 
 #[cfg(target_arch = "x86")]
 const KERNEL_ADDRESS: usize = 0xC010_0000;
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_arch = "x86"))]
 const KERNEL_ADDRESS: usize = 0xFFFF_FFFF_8010_0000;
 
 static CONSTANT: u32 = 1;
@@ -31,16 +31,41 @@ fn delta_main() -> usize {
         JOB_READ_NULL => drop(read(0)),
         JOB_WRITE_CONSTANT => write(&raw const CONSTANT as usize),
         JOB_DISABLE_INTERRUPTS => {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             // SAFETY: the CPU must refuse this.
-            unsafe { asm!("cli") }
+            unsafe {
+                asm!("cli")
+            }
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: the CPU must refuse this.
+            unsafe {
+                asm!("msr daifset, #2")
+            }
         }
         JOB_USE_PORT => {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             // SAFETY: the CPU must refuse this, because only the serial driver has the port.
-            unsafe { asm!("out dx, al", in("dx") 0x3F8u16, in("al") b'!') }
+            unsafe {
+                asm!("out dx, al", in("dx") 0x3F8u16, in("al") b'!')
+            }
+            // There are no ports, but the timer of the kernel is as close.
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: the CPU must refuse this.
+            unsafe {
+                asm!("msr cntp_ctl_el0, xzr")
+            }
         }
         JOB_USE_FPU => {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             // SAFETY: hardware x87/SSE FPU is enabled and saved per thread; `fninit` must succeed.
-            unsafe { asm!("fninit") }
+            unsafe {
+                asm!("fninit")
+            }
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: floating point is on and saved per thread, so this must succeed.
+            unsafe {
+                asm!("fmov d0, #1.0", out("d0") _)
+            }
         }
         JOB_RUN_DATA => {
             let page = vm_allocate(1).expect("memory");
@@ -77,11 +102,23 @@ fn write(address: usize) {
     unsafe { (address as *mut u32).write_volatile(2) }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+type Code = u8;
+#[cfg(target_arch = "aarch64")]
+type Code = u32;
+
+/// `ret`, a complete function.
+const RETURN: Code = if cfg!(target_arch = "aarch64") {
+    0xD65F_03C0_u32 as Code
+} else {
+    0xC3
+};
+
 /// Writes `ret` to the page and calls it.
 fn run_return_instruction(page: *mut u8) {
     // SAFETY: the page is writable, and `ret` is a complete function.
     unsafe {
-        page.write_volatile(0xC3);
+        page.cast::<Code>().write_volatile(RETURN);
         core::mem::transmute::<*mut u8, extern "C" fn()>(page)();
     }
 }
@@ -141,7 +178,7 @@ fn memory() {
         let last = pages.add(2 * 4096);
         let both = vm_protect(last, 1, vm_prot::WRITE | vm_prot::EXEC);
         assert_eq!(both, Err(errno::EPERM));
-        last.write(0xC3);
+        last.cast::<Code>().write(RETURN);
         vm_protect(last, 1, vm_prot::RX).expect("protect");
         core::mem::transmute::<*mut u8, extern "C" fn()>(last)();
     }

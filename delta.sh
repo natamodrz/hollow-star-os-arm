@@ -3,11 +3,11 @@ set -euo pipefail
 
 # =========================================================
 # Hollow Star OS (Standard Edition) — Build & Test Runner
-# Supports dual architecture: x86 (i686 32-bit) & x86_64
+# Architectures: x86 (i686 32-bit), x86_64, and aarch64 (Raspberry Pi 3)
 # =========================================================
 export PATH="/opt/homebrew/bin:$PATH"
 
-ARCH="${ARCH:-all}"                         # x86 | x86_64 | all
+ARCH="${ARCH:-all}"                         # x86 | x86_64 | aarch64 | all (both PCs)
 PROFILE="${PROFILE:-debug}"                 # debug | release
 QEMU_DISPLAY="${QEMU_DISPLAY:-none}"        # none | default
 # Only for a system that hangs: a test ends as soon as all is there, after about 30 seconds on a free
@@ -21,6 +21,13 @@ HOST_TEST_PKGS="${HOST_TEST_PKGS:-hal-core board-pc sched-core ipc-core swap-cor
 
 TARGET_X86="targets/i686-unknown-none.json"
 TARGET_X64="x86_64-unknown-none"
+TARGET_ARM="aarch64-unknown-none"
+# The kernel leaves the registers for floating point to the programs.
+TARGET_ARM_KERNEL="aarch64-unknown-none-softfloat"
+# Not for ARM boards: PC hardware, programs for Linux on x86_64, and what runs ARM64 programs there.
+PC_ONLY="board-pc drv-ata drv-ps2 drv-rtc drv-power drv-host linux linux-manager lin-compat linux-tool arm64-runner"
+# TODO(TBA-26): not ported yet (stages 4 and 5).
+ARM_LATER="drv-fb drv-audio drv-net drv-usb"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -58,9 +65,10 @@ selected_arches() {
   case "$ARCH" in
     x86|i686)     echo "x86" ;;
     x86_64|amd64) echo "x86_64" ;;
+    aarch64|arm64) echo "aarch64" ;;
     all)          echo "x86 x86_64" ;;
     *)
-      err "Invalid ARCH='$ARCH' (expected: x86, x86_64, all)"
+      err "Invalid ARCH='$ARCH' (expected: x86, x86_64, aarch64, all)"
       exit 1
       ;;
   esac
@@ -70,15 +78,17 @@ selected_arches() {
 TESTS="${TESTS:-}"
 [ "$TESTS" = "0" ] && TESTS=""
 
-# Cargo flags for building freestanding code for one architecture.
+# Cargo flags for building freestanding code for one architecture, or for its `kernel` if that is
+# the second argument.
 target_flags() {
   local arch="$1"
   cargo_vendor_args
-  if [ "$arch" = "x86" ]; then
-    printf '%s\n' --target "$TARGET_X86" -Z json-target-spec
-  else
-    printf '%s\n' --target "$TARGET_X64"
-  fi
+  case "$arch-${2:-}" in
+    x86-*)          printf '%s\n' --target "$TARGET_X86" -Z json-target-spec ;;
+    aarch64-kernel) printf '%s\n' --target "$TARGET_ARM_KERNEL" ;;
+    aarch64-*)      printf '%s\n' --target "$TARGET_ARM" ;;
+    *)              printf '%s\n' --target "$TARGET_X64" ;;
+  esac
   printf '%s\n' -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
 }
 
@@ -86,11 +96,51 @@ target_flags() {
 program_dir() {
   local triple="$TARGET_X64"
   [ "$1" = "x86" ] && triple="i686-unknown-none"
+  [ "$1" = "aarch64" ] && triple="$TARGET_ARM"
   echo "$PWD/target/$triple/release"
+}
+
+# So far without screen, sound, network and ports (TBA-26, stages 1 to 3).
+build_arm() {
+  local flags=() profile=() packages line objcopy
+  objcopy="$(find_objcopy)"
+  if [ -z "$objcopy" ]; then
+    err "llvm-objcopy not found. Install: rustup component add llvm-tools"
+    exit 1
+  fi
+  while IFS= read -r line; do
+    flags+=("$line")
+  done < <(target_flags aarch64)
+  [ "$PROFILE" = "release" ] && profile=(--release)
+  mkdir -p target
+  export RUSTC_BOOTSTRAP=1 PROGRAM_DIR
+  PROGRAM_DIR="$(program_dir aarch64)"
+  for packages in "drv-serial drv-sd vfsd netfs swapd pipes guardian selftest $(disk_apps aarch64 | cut -d' ' -f1 | grep -vx shell | tr '\n' ' ')" \
+    "shell" "init"; do
+    info "Building EL0 programs for aarch64: $packages"
+    # shellcheck disable=SC2086
+    cargo build --release "${flags[@]}" $(printf -- '--package %s ' $packages)
+  done
+  tools/delta-sysroot.sh aarch64 > /dev/null
+  DELTA_ARCH=aarch64 tools/delta-cc -O2 -o "$PROGRAM_DIR/cc-hello" ports/cc-hello/hello.c
+  flags=()
+  while IFS= read -r line; do
+    flags+=("$line")
+  done < <(target_flags aarch64 kernel)
+  info "Building kernel for aarch64 (profile=$PROFILE)..."
+  cargo build --package kernel "${flags[@]}" ${profile[@]+"${profile[@]}"}
+  cp "target/$TARGET_ARM_KERNEL/$PROFILE/kernel" target/kernel-aarch64.elf
+  # The firmware of the board loads the bare image.
+  "$objcopy" -O binary target/kernel-aarch64.elf target/kernel8.img
+  ok "Built target/kernel8.img ($(wc -c < target/kernel8.img | tr -d ' ') B)"
 }
 
 build_one() {
   local arch="$1" flags=() profile=() packages
+  if [ "$arch" = "aarch64" ]; then
+    build_arm
+    return
+  fi
   while IFS= read -r line; do
     flags+=("$line")
   done < <(target_flags "$arch")
@@ -151,8 +201,19 @@ cmd_check() {
       flags+=("$line")
     done < <(target_flags "$a")
     info "Running clippy (-D warnings) for $a..."
+    local exclude="board-raspi3b"
+    [ "$a" = "aarch64" ] && exclude="kernel $PC_ONLY $ARM_LATER"
+    # shellcheck disable=SC2046
     RUSTC_BOOTSTRAP=1 PROGRAM_DIR="$(program_dir "$a")" \
-      cargo clippy --workspace "${flags[@]}" -- -D warnings
+      cargo clippy --workspace $(printf -- '--exclude %s ' $exclude) "${flags[@]}" -- -D warnings
+    if [ "$a" = "aarch64" ]; then
+      flags=()
+      while IFS= read -r line; do
+        flags+=("$line")
+      done < <(target_flags aarch64 kernel)
+      RUSTC_BOOTSTRAP=1 PROGRAM_DIR="$(program_dir "$a")" \
+        cargo clippy --package kernel "${flags[@]}" -- -D warnings
+    fi
   done
   info "Checking the DeltaFS driver for the development computer..."
   deltafs_tool fmt -- --check
@@ -215,7 +276,8 @@ deck_files() {
 
 # `<package> <path>` of the programs in apps/disk-apps.txt, without comments.
 disk_apps() {
-  grep -v '^#' apps/disk-apps.txt | grep -v '^[[:space:]]*$'
+  grep -v '^#' apps/disk-apps.txt | grep -v '^[[:space:]]*$' |
+    if [ "${1:-}" = "aarch64" ]; then grep -v '^drv-host '; else cat; fi
 }
 
 # `<file>=<path>` of the root certificates that HTTPS trusts, taken from this computer
@@ -257,10 +319,10 @@ system_files() {
   local arch="$1" package path
   while read -r package path; do
     echo "$(program_dir "$arch")/$package=$path"
-  done < <(disk_apps)
+  done < <(disk_apps "$arch")
   echo "$(program_dir "$arch")/cc-hello=/system/apps/CcHello.hsapp/exec"
   # Names of the network commands, which Bash runs like those of BusyBox.
-  echo "drivers/drv-host/Info=/system/Library/Extensions/Host.dkex/Info"
+  [ "$arch" = "aarch64" ] || echo "drivers/drv-host/Info=/system/Library/Extensions/Host.dkex/Info"
   echo "apps/utilities/nettools/nettools.applets=/system/bin/nettools.applets"
   echo "apps/utilities/systools/systools.applets=/system/bin/systools.applets"
   # Default values of settings, which Settings shows and goes back to.
@@ -302,14 +364,17 @@ installer_files() {
 # X11 is Xwayland, which the Wayland server starts, with xeyes to try it.
 # CxxTest checks the C++ runtime of tools/delta-cxx (exceptions, RTTI, threads, std::filesystem).
 SYSTEM_PORTS="bash busybox htop sdl2 cxx-test x11"
+# TODO(TBA-26): the others need the screen and C++ on ARM boards (stages 4 and 5).
+ARM_PORTS="bash busybox htop"
 
 # `<file>=<path>` of the ports in `$SYSTEM_PORTS` and those named in `$PORTS` for architecture
 # `$1`, as their recipe lists them in `install.txt`. Missing ones, and those older than their
 # recipe or the C library, are built first.
 port_files() {
-  local name list
+  local name list ports="$SYSTEM_PORTS"
+  [ "$1" = "aarch64" ] && ports="$ARM_PORTS"
   # shellcheck disable=SC2086
-  for name in $(printf '%s\n' $SYSTEM_PORTS ${PORTS:-} | awk '!seen[$0]++'); do
+  for name in $(printf '%s\n' $ports ${PORTS:-} | awk '!seen[$0]++'); do
     list="target/ports/$name-$1/install.txt"
     [ -f "ports/$name/build.sh" ] || { err "No port named $name in ports/"; exit 1; }
     if [ ! -f "$list" ] || [ -n "$(find "ports/$name" userland/libdelta-posix userland/libdelta \
@@ -459,20 +524,36 @@ all_lines() {
   done
 }
 
+# Whether all these texts are in file $1.
+has_all() {
+  local file="$1" text
+  shift
+  for text in "$@"; do
+    grep -qF "$text" "$file" || return 1
+  done
+}
+
 smoke_one() {
   local arch="$1" controller="$2" expected="$3"
   shift 3
   local commands=("$@")
-  local qemu_bin kernel_img mem_mb log_file sound usb
-  if [ "$arch" = "x86" ]; then
-    qemu_bin="qemu-system-i386"
-    kernel_img="target/kernel-x86.elf"
-    mem_mb="256M"
-  else
-    qemu_bin="qemu-system-x86_64"
-    kernel_img="target/kernel-x86_64.mb.elf"
-    mem_mb="512M"
-  fi
+  local qemu_bin kernel_img mem_mb log_file machine hardware
+  case "$arch" in
+    x86)
+      qemu_bin="qemu-system-i386"
+      kernel_img="target/kernel-x86.elf"
+      mem_mb="256M"
+      ;;
+    aarch64)
+      qemu_bin="qemu-system-aarch64"
+      kernel_img="target/kernel8.img"
+      ;;
+    *)
+      qemu_bin="qemu-system-x86_64"
+      kernel_img="target/kernel-x86_64.mb.elf"
+      mem_mb="512M"
+      ;;
+  esac
   log_file="target/qemu-smoke-$arch-$controller.log"
 
   if ! command -v "$qemu_bin" >/dev/null 2>&1; then
@@ -483,23 +564,30 @@ smoke_one() {
   local disk=(-drive "file=target/smoke-$arch.img,format=raw,if=none,id=disk" -audiodev none,id=sound)
   disk+=(-drive "file=target/smoke-stick.img,format=raw,if=none,id=stick")
   disk+=(-drive "file=target/smoke.iso,format=raw,if=none,id=cd,media=cdrom,readonly=on")
-  if [ "$controller" = "ahci" ]; then
+  machine=(-M pc -m "${SMOKE_MEM:-${mem_mb:-}}" -smp "$SMOKE_CPUS")
+  [ -n "${SMOKE_CPU_MODEL:-}" ] && machine+=(-cpu "$SMOKE_CPU_MODEL")
+  # What the drivers must have found.
+  hardware=("[screen] Desktop" "[usb]    Mouse" "[usb]    Keyboard" "[usb]    Disk")
+  if [ "$controller" = "card" ]; then
+    # The board has its four cores, 1 GiB and a slot for the card.
+    machine=(-M raspi3b)
+    disk=(-drive "file=target/smoke-$arch.img,format=raw,if=sd")
+    hardware=("[sd]     Card 0")
+  elif [ "$controller" = "ahci" ]; then
     disk+=(-device ich9-ahci,id=ahci -device ide-hd,drive=disk,bus=ahci.0)
     disk+=(-device ide-cd,drive=cd,bus=ahci.1)
     disk+=(-device intel-hda -device hda-output,audiodev=sound)
     disk+=(-device pci-ohci,id=usb -device usb-mouse,bus=usb.0)
     disk+=(-device qemu-xhci,id=fast -device usb-kbd,bus=fast.0)
     disk+=(-device usb-storage,drive=stick,bus=fast.0)
-    usb="Keyboard"
-    sound="HD Audio"
+    hardware+=("HD Audio is ready")
   else
     disk+=(-device ide-hd,drive=disk,bus=ide.0 -device ide-cd,drive=cd,bus=ide.1)
     disk+=(-device AC97,audiodev=sound -device edu)
     disk+=(-device piix3-usb-uhci,id=usb -device usb-mouse,bus=usb.0)
     disk+=(-device usb-ehci,id=fast -device usb-kbd,bus=fast.0)
     disk+=(-device usb-storage,drive=stick,bus=fast.0)
-    sound="AC'97"
-    usb="Keyboard"
+    hardware+=("AC'97 is ready")
   fi
 
   info "Running QEMU smoke test ($qemu_bin, $controller disk, timeout=${SMOKE_TIMEOUT}s, marker='$EXPECT_MARKER')..."
@@ -510,10 +598,7 @@ smoke_one() {
   exec 3<>"$keyboard"
 
   "$qemu_bin" \
-    -M pc \
-    -m "${SMOKE_MEM:-$mem_mb}" \
-    -smp "$SMOKE_CPUS" \
-    ${SMOKE_CPU_MODEL:+-cpu "$SMOKE_CPU_MODEL"} \
+    "${machine[@]}" \
     -display "$QEMU_DISPLAY" \
     -serial stdio \
     -no-reboot \
@@ -541,9 +626,7 @@ smoke_one() {
         typed=$((typed + 1))
       else
         if grep -qF "$EXPECT_MARKER" "$log_file" && all_lines "$log_file" "$expected" &&
-          grep -qF "[screen] Desktop" "$log_file" && grep -qF "$sound is ready" "$log_file" &&
-          grep -qF "[usb]    Mouse" "$log_file" && grep -qF "[usb]    $usb" "$log_file" &&
-          grep -qF "[usb]    Disk" "$log_file"; then
+          has_all "$log_file" "${hardware[@]}"; then
           found_marker=1
           break
         fi
@@ -574,7 +657,7 @@ smoke_one() {
   if [ "$found_marker" -eq 1 ]; then
     ok "Smoke test PASSED for $arch with $controller disk ('$EXPECT_MARKER')"
   else
-    err "Smoke test FAILED for $arch with $controller disk (missing '$EXPECT_MARKER', '$expected', the sound, the USB devices or the desktop within ${SMOKE_TIMEOUT}s)"
+    err "Smoke test FAILED for $arch with $controller disk (missing '$EXPECT_MARKER', '$expected' or one of: ${hardware[*]} within ${SMOKE_TIMEOUT}s)"
     exit 1
   fi
 }
@@ -682,7 +765,24 @@ guardian_files() {
   echo "$folder/smoke.hspkg=/user/smoke.hspkg"
 }
 
+# TODO(TBA-26): screen, input, sound and network come with stages 4 and 5.
+smoke_arm() {
+  build_arm
+  make_disk aarch64 target/smoke-aarch64.img
+  smoke_one aarch64 card "Exit code 0;Read back: second line;POSIX OK;GUARDIAN OK;Developer mode: off;\[init]   Isolation, IPC, shared memory and cleanup OK;GNU bash, version 5;built by delta-cc;saved on a card;  pid parent" \
+    "write /user/smoke.txt saved on a card" "run /system/apps/Hello.hsapp" "run /system/apps/HelloC.hsapp" \
+    "run /system/apps/PosixTest.hsapp one two" "sudo echo GUARDIAN OK" "run /system/bin/guard" \
+    "run /system/bin/bash --version" "run /system/apps/CcHello.hsapp" "cat /user/smoke.txt" "ps"
+  # The card keeps the file when the board starts again.
+  smoke_one aarch64 card "saved on a card" "cat /user/smoke.txt"
+  rm -f target/smoke-aarch64.img
+}
+
 cmd_smoke() {
+  if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+    smoke_arm
+    return
+  fi
   cmd_build
   tools/arm64_test.py target/arm64-test.elf
   start_web
@@ -846,7 +946,7 @@ case "${1:-}" in
     echo "Usage: ./delta.sh {build|check|unit|smoke|run|put|mount|pack|usb|update-folder|iso|netboot|ipxe|gdb|ci|clean}"
     echo ""
     echo "Optional environment variables:"
-    echo "  ARCH=all|x86|x86_64     Target architecture (default: all)"
+    echo "  ARCH=all|x86|x86_64|aarch64  Target architecture (default: all, both PCs)"
     echo "  PROFILE=debug|release   Cargo build profile (default: debug)"
     echo "  QEMU_DISPLAY=none|...   QEMU display mode (default: none)"
     echo "  EXPECT_MARKER='...'     Expected serial smoke marker"

@@ -30,6 +30,8 @@ pub use delta_abi::KILLED_EXIT_CODE;
 const MACHINE: u16 = delta_abi::elf_machine::EM_386;
 #[cfg(target_arch = "x86_64")]
 const MACHINE: u16 = delta_abi::elf_machine::EM_X86_64;
+#[cfg(target_arch = "aarch64")]
+const MACHINE: u16 = EM_AARCH64;
 
 /// User address ranges. Page 0 stays unmapped. Everything lies below 2 GiB, so addresses returned
 /// by system calls are never mistaken for (negative) errors in 32-bit programs.
@@ -362,7 +364,7 @@ fn start_process(
 /// A new address space with the program and its start information, entry point, and whether it
 /// runs in 32-bit compatibility mode on `x86_64`.
 fn prepare(elf: &[u8], start: &[u8]) -> Result<(Space, usize, bool), isize> {
-    // ARM64 programs run in `arm64-runner`, which finds them at `ARM64_PROGRAM`.
+    // On PCs, ARM64 programs run in `arm64-runner`, which finds them at `ARM64_PROGRAM`.
     // On `x86_64`, 32-bit IA-32 (`EM_386`) ELF32 binaries run natively in compatibility mode.
     let (program, guest, compat32) = match Program::parse(elf, MACHINE) {
         Ok(program) => (program, None, false),
@@ -475,6 +477,9 @@ fn copy_pages(
                 let target = (frame + (from - page)) as *mut u8;
                 core::ptr::copy_nonoverlapping(data.as_ptr(), target, data.len());
             }
+        }
+        if access == Access::Execute {
+            arch::code_written(frame, PAGE_SIZE);
         }
     }
     Ok(())
@@ -930,6 +935,9 @@ pub fn thread_create(
         let sp = (stack_top & !15).checked_sub(20).ok_or(errno::EINVAL)?;
         user::write_value(me.space, sp, &[0u32, arg as u32])?;
         sp
+    } else if cfg!(target_arch = "aarch64") {
+        // The argument and the address to return to are in registers.
+        stack_top & !15
     } else {
         let sp = (stack_top & !15).checked_sub(8).ok_or(errno::EINVAL)?;
         user::write_value(me.space, sp, &0usize)?;
@@ -1607,7 +1615,7 @@ pub fn allocate_dma(me: Current) -> Result<(usize, usize), isize> {
     let frame = pmm::alloc_dma_frame().ok_or(errno::ENOMEM)?;
     if uncached {
         // The zeros must not overwrite later data.
-        crate::arch::flush_caches();
+        crate::arch::flush_page_to_memory(phys_to_virt(frame.as_usize()));
     }
     if me.space.map(address, frame, access, true).is_none() {
         pmm::free_frame(frame).expect("frame was just allocated");

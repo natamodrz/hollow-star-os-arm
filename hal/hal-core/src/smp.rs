@@ -37,7 +37,7 @@ impl CpuTopology {
     }
 }
 
-/// Interrupt controller private to each CPU (Local APIC on PCs). Methods act on the calling CPU.
+/// Interrupt controller private to each CPU (Local APIC on PCs, registers beside the cores on ARM). Methods act on the calling CPU.
 /// Call the ones that signal another CPU with local interrupts disabled.
 pub trait LocalIrq {
     fn init_cpu(&self, boot_cpu: bool);
@@ -46,9 +46,9 @@ pub trait LocalIrq {
     fn send_ipi(&self, hw_id: u32, vector: u8);
     /// Puts CPU `hw_id` into its "wait for start" state.
     fn reset_cpu(&self, hw_id: u32);
-    /// Interrupts CPU `hw_id` even if it accepts no interrupts (NMI).
+    /// Interrupts CPU `hw_id` even if it accepts no interrupts (NMI, or FIQ on ARM).
     fn interrupt_always(&self, hw_id: u32);
-    /// Starts CPU `hw_id` in real mode at `entry_phys` (page-aligned, below 1 MiB).
+    /// Starts CPU `hw_id` at `entry_phys`. PCs: in real mode, page-aligned, below 1 MiB.
     fn start_cpu(&self, hw_id: u32, entry_phys: u32);
     /// Starts the one-shot, interrupt-free countdown used to calibrate the timer.
     fn calibration_start(&self);

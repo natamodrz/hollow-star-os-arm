@@ -1,6 +1,6 @@
 hollow-star-os/
 ├── AGENTS.md                 # Permanent ecosystem & engineering rules for AI agents
-├── Cargo.toml                # Rust workspace (dual-arch x86 i686 + x86_64 kernel, HAL, drivers, FS, compat, apps)
+├── Cargo.toml                # Rust workspace (kernel for x86 i686, x86_64 and aarch64, HAL, drivers, FS, compat, apps)
 ├── LICENSE                   # GNU General Public License v3.0 (GPL-3.0)
 ├── README.md                 # Main English project documentation (vibe-coded warning, targets, build, releases)
 ├── rust-toolchain.toml       # Pinned Rust stable toolchain & required components (rustfmt, clippy, llvm-tools, rust-src)
@@ -9,7 +9,7 @@ hollow-star-os/
 ├── .github/workflows/images.yml # GitHub builds the CD/DVD and USB images of each push, releases them
 ├── targets/
 │   └── i686-unknown-none.json# Freestanding 32-bit IA-32 soft-float Rust target specification
-├── delta.sh                  # Unified dual-arch build/check/unit/smoke/ci script (i386 + x86_64)
+├── delta.sh                  # Build/check/unit/smoke/ci script for PCs (i386 + x86_64), and for ARM boards with ARCH=aarch64
 ├── run-qemu.sh               # QEMU wrapper for qemu-system-i386 and qemu-system-x86_64
 ├── run-gui.sh                # Builds the system and opens it in a QEMU window
 ├── docs/
@@ -18,13 +18,14 @@ hollow-star-os/
 │   ├── MILESTONES.md         # Roadmap & status for M1–M7 and v1.0.0
 │   ├── features_tba.md       # Planned features TBA-0..26, adapted from Deck to PCs (Polish)
 │   └── guides/               # For people and AI agents: apps.md, porting-linux.md, drivers.md
-├── kernel/                   # Delta Kernel (Ring 0: arch/{x86,x86_64} boot/GDT/IDT/MMU/context + arch/fpu.rs x87/SSE fxsave/fxrstor, PMM, IRQ, threads, SMP, processes, system calls, signals (signal.rs, sched/signal.rs, arch/*/signal.rs), Shm, drivers from disk (extensions.rs), kernel console (console.rs, arch/msr.rs), swap file and lazy memory (swap.rs), code made for other systems (foreign.rs), boot self-test)
+├── kernel/                   # Delta Kernel (Ring 0: arch/{x86,x86_64} boot/GDT/IDT/MMU/context + arch/fpu.rs x87/SSE fxsave/fxrstor, arch/aarch64 boot/exceptions/MMU/caches, board/{pc,raspi}.rs, PMM, IRQ, threads, SMP, processes, system calls, signals (signal.rs, sched/signal.rs, arch/*/signal.rs), Shm, drivers from disk (extensions.rs), kernel console (console.rs, arch/msr.rs), swap file and lazy memory (swap.rs), code made for other systems (foreign.rs), boot self-test)
 │   ├── elf-core/             # ELF32/ELF64 program parser with host tests
 │   ├── ipc-core/             # Ports, capabilities, calls, services and IRQ lines with host tests
 │   ├── sched-core/           # Scheduling policy (priorities, quanta, wakeups) with host tests
 │   └── swap-core/            # Places in the swap file with host tests
 ├── hal/
 │   ├── hal-core/             # Hardware-agnostic traits (Board, SerialConsole, Timer, IRQ, Multiboot1/2 BootInfo parser)
+│   ├── board-raspi3b/        # Raspberry Pi 3 and Zero 2 W (PL011, generic timer, interrupts, firmware mailbox, pins of the card slot, linker script)
 │   └── board-pc/             # Netbook/PC hardware layer (16550 COM1, VGA text, 8259 PIC, 8254 PIT, Local APIC, PCI disk controllers, CPUID, ACPI RSDP/MADT, linker script)
 ├── drivers/
 │   ├── drv-ata/              # Ring-3 disk server for IDE, AHCI, CD/DVD and audio CDs (ATAPI) and RAM disks (svc.blk); dma.rs: DMA for IDE
@@ -32,12 +33,12 @@ hollow-star-os/
 │   ├── drv-fb/               # Ring-3 screen server (svc.fb), Intel HD VSync, HW cursor, BCS blitter, and Haswell 3D RCS0 (render.rs)
 │   ├── drv-ps2/              # Ring-3 keyboard, mouse and touchpad server (svc.kbd)
 │   ├── drv-net/              # Ring-3 driver for wired network cards (e1000 and igb, e100, RTL8139, RTL8169, Atheros AR8131/AR8132) and the socket server svc.net with the firewall (firewall.rs)
-│   ├── drv-sd/               # Ring-3 driver for memory card readers (SD standard, Realtek RTS5227)
+│   ├── drv-sd/               # Ring-3 driver for memory card readers (SD standard, Realtek RTS5227) and the system card of ARM boards
 │   ├── drv-usb/              # Ring-3 driver for USB keyboards, mice, disks and hubs
 │   ├── drv-host/             # Ring-3 link to the computer of a virtual machine (virtio serial port): clipboard, battery, files, memory for its graphics processor (desktop and 3D)
 │   ├── drv-power/            # Ring-3 battery server (svc.power), runs ACPI code of the BIOS
 │   ├── drv-rtc/              # Ring-3 date and time server (svc.clock)
-│   └── drv-serial/           # Ring-3 16550 serial server (svc.uart)
+│   └── drv-serial/           # Ring-3 serial server (svc.uart): ns16550.rs for PCs, pl011.rs for ARM boards
 ├── fs/                       # DeltaFS, FAT32, ext2, ISO 9660 and the common file tree, with host tests
 │   ├── src/accounts.rs       # Accounts in /user/accounts, passwords, /user of the account
 │   ├── src/audio.rs          # Audio CDs: tracks as WAV files, names from CD-Text

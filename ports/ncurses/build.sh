@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds ncurses, the library for programs that fill the terminal, with tools/delta-cc:
 #
-#   ports/ncurses/build.sh [x86_64|x86]
+#   ports/ncurses/build.sh [x86_64|x86|aarch64]
 #
 # The sources are downloaded once to target/ports/downloads (checked with SHA-256). The result is in
 # target/ports/ncurses-<arch>/prefix: lib/libncursesw.a (with libpanelw, libmenuw and libformw),
@@ -14,7 +14,8 @@ ARCH="${1:-x86_64}"
 case "$ARCH" in
   x86_64) host=x86_64-pc-elf ;;
   x86|i686) ARCH=x86; host=i686-pc-elf ;;
-  *) echo "usage: ports/ncurses/build.sh [x86_64|x86]" >&2; exit 2 ;;
+  aarch64) host=aarch64-pc-elf ;;
+  *) echo "usage: ports/ncurses/build.sh [x86_64|x86|aarch64]" >&2; exit 2 ;;
 esac
 VERSION=6.6
 SHA256=355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11

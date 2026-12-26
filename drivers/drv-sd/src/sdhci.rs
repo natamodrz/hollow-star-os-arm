@@ -12,8 +12,8 @@ const ARGUMENT: usize = 0x08;
 /// Kind of transfer, and the command in the upper half.
 const COMMAND: usize = 0x0C;
 const ANSWER: usize = 0x10;
-const DATA: usize = 0x20;
-const STATE: usize = 0x24;
+pub const DATA: usize = 0x20;
+pub const STATE: usize = 0x24;
 const CONTROL: usize = 0x28;
 const POWER: usize = 0x29;
 const CLOCK: usize = 0x2C;
@@ -54,10 +54,13 @@ pub struct Sdhci {
     /// Frequency that is divided for the card.
     base_khz: u32,
     version: u8,
+    /// The slot of an ARM board, which does not tell whether there is a card.
+    board: bool,
 }
 
 impl Sdhci {
-    pub fn open(registers: Registers) -> Result<Self> {
+    /// `board_khz`: the frequency for an ARM board, whose controller does not know it.
+    pub fn open(registers: Registers, board_khz: Option<u32>) -> Result<Self> {
         let version = registers.read_half(VERSION) as u8;
         let abilities = registers.read(ABILITIES);
         let mhz = match version {
@@ -67,8 +70,9 @@ impl Sdhci {
         let host = Self {
             registers,
             // The highest value that there is makes the clock too slow at worst.
-            base_khz: if mhz == 0 { 200 } else { mhz } * 1000,
+            base_khz: board_khz.unwrap_or(if mhz == 0 { 200 } else { mhz } * 1000),
             version,
+            board: board_khz.is_some(),
         };
         host.reset(ALL)?;
         host.prepare();
@@ -147,11 +151,11 @@ impl Sdhci {
 
 impl Host for Sdhci {
     fn present(&mut self) -> bool {
-        self.registers.read(STATE) & INSERTED != 0
+        self.board || self.registers.read(STATE) & INSERTED != 0
     }
 
     fn protected(&mut self) -> bool {
-        self.registers.read(STATE) & WRITABLE == 0
+        !self.board && self.registers.read(STATE) & WRITABLE == 0
     }
 
     fn power(&mut self, on: bool) -> Result<()> {

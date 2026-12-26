@@ -1,15 +1,17 @@
-//! Board selection bridge connecting `kernel/` to `hal-core` implementations.
+//! PCs and netbooks.
 
 use crate::sync::IrqSpinLock;
 use board_pc::PcBoard;
 use board_pc::acpi::PowerOff;
 use board_pc::lapic::LocalApic;
 use hal_core::{
-    BootInfo, FramebufferInfo, InterruptController, LocalIrq, MemoryKind, MemoryRegion,
-    SerialConsole, Timer,
+    BootInfo, BootProtocol, FramebufferInfo, InterruptController, LocalIrq, MemoryKind,
+    MemoryRegion, SerialConsole, Timer,
 };
 
 pub const NAME: &str = PcBoard::NAME;
+/// What counts the time, for the start messages.
+pub const TIMER: &str = "PIC remapped (0x20..0x2F); PIT";
 
 /// Several CPUs may change IRQ masks at the same time.
 static IRQ_MASKS: IrqSpinLock<()> = IrqSpinLock::new(());
@@ -17,6 +19,13 @@ static IRQ_MASKS: IrqSpinLock<()> = IrqSpinLock::new(());
 /// What the BIOS uses memory for.
 static MEMORY: IrqSpinLock<Option<BootInfo>> = IrqSpinLock::new(None);
 static POWER_OFF: IrqSpinLock<Option<PowerOff>> = IrqSpinLock::new(None);
+
+/// Reads what the bootloader left at `address`.
+pub fn boot_info(magic: usize, address: usize) -> BootInfo {
+    // SAFETY: both come directly from the Multiboot1/2 bootloader.
+    unsafe { BootInfo::from_multiboot(magic as u32, address) }
+        .unwrap_or_else(|_| BootInfo::empty(BootProtocol::Unknown))
+}
 
 pub fn init(boot_info: BootInfo) -> PcBoard {
     *MEMORY.lock() = Some(boot_info);

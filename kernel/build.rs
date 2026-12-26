@@ -37,14 +37,16 @@ fn main() {
     // Must match `KERNEL_BASE` in `src/mem/mod.rs`.
     let kernel_base = match arch.as_str() {
         "x86" => "0xC0000000",
-        "x86_64" => "0xFFFFFFFF80000000",
+        "x86_64" | "aarch64" => "0xFFFFFFFF80000000",
         other => panic!("unsupported kernel target_arch: {other}"),
     };
 
-    let linker_script = workspace_root
-        .join("hal")
-        .join("board-pc")
-        .join("linker.ld");
+    let board = if arch == "aarch64" {
+        "board-raspi3b"
+    } else {
+        "board-pc"
+    };
+    let linker_script = workspace_root.join("hal").join(board).join("linker.ld");
 
     println!("cargo:rerun-if-changed={}", linker_script.display());
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());

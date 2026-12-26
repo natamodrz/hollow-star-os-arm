@@ -7,8 +7,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use hal_core::{MemoryKind, MemoryRegion, PAGE_SIZE, PhysAddr};
 
 use crate::arch::MmuConfig;
-use crate::arch::paging::{PRESENT, Space, WRITABLE};
+use crate::arch::entry::{PRESENT, WRITABLE};
+use crate::arch::paging::Space;
 use crate::mem::{KernelLayout, phys_to_virt, pmm};
+
+pub use crate::arch::entry::{self, entries_added, init_memory_types, physical_end};
 
 pub type Entry = u64;
 pub const LEVELS: usize = 4;

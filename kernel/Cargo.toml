@@ -3,7 +3,7 @@ name = "kernel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Delta Kernel — dual-arch (x86 32-bit & x86_64) microkernel for Hollow Star OS"
+description = "Delta Kernel — microkernel for x86, x86_64 and ARM64, for Hollow Star OS"
 
 [[bin]]
 name = "kernel"
@@ -17,4 +17,9 @@ ipc-core = { path = "ipc-core" }
 swap-core = { path = "swap-core" }
 elf-core = { path = "elf-core" }
 hal-core = { path = "../hal/hal-core" }
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
 board-pc = { path = "../hal/board-pc" }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+board-raspi3b = { path = "../hal/board-raspi3b" }

@@ -79,6 +79,21 @@ global_asm!(
     back = const SyscallId::SignalReturn as usize,
 );
 
+#[cfg(target_arch = "aarch64")]
+global_asm!(
+    ".global __delta_signal_entry",
+    "__delta_signal_entry:",
+    // x0 = signal, x1 = saved registers, which lie at the stack pointer.
+    "    mov x19, x1",
+    "    bl {dispatch}",
+    "    mov x0, x19",
+    "    mov x8, {back}",
+    "    svc #0",
+    "    udf #0",
+    dispatch = sym __delta_signal_dispatch,
+    back = const SyscallId::SignalReturn as usize,
+);
+
 /// How many handlers have run: `poll` and `select` end with `EINTR` when it changes.
 static HANDLED: Global<usize> = Global::new(0);
 
@@ -149,7 +164,7 @@ pub fn unblock(before: u32) {
     mask(sig::SET_MASK, before);
 }
 
-/// Signals of a `sigset_t`, which is 32 bits wide on `x86` and 64 on `x86_64`.
+/// Signals of a `sigset_t`, which is 32 bits wide on `x86` and 64 on the others.
 #[allow(clippy::unnecessary_cast)]
 fn low(set: c_ulong) -> u32 {
     set as u32

@@ -199,7 +199,7 @@ This repository uses `MAJOR.MILESTONE.PATCH`:
 
 ### Prerequisites
 - Rust `stable` toolchain with components `rustfmt`, `clippy`, `llvm-tools`, and `rust-src` (pinned in [rust-toolchain.toml](rust-toolchain.toml)).
-- QEMU x86 emulators: `qemu-system-i386` and `qemu-system-x86_64` (e.g., `brew install qemu` on macOS).
+- QEMU x86 emulators: `qemu-system-i386` and `qemu-system-x86_64` (e.g., `brew install qemu` on macOS), and `qemu-system-aarch64` for the ARM64 build.
 
 ### Commands
 ```bash
@@ -212,6 +212,9 @@ This repository uses `MAJOR.MILESTONE.PATCH`:
 # Build or smoke-test a single architecture
 ARCH=x86 ./delta.sh smoke
 ARCH=x86_64 ./delta.sh smoke
+
+# The same system for the Raspberry Pi 3 (in progress: kernel, card and shell, no screen yet)
+ARCH=aarch64 ./delta.sh smoke
 
 # Formatting and Clippy checks (-D warnings) for both i686 and x86_64
 ./delta.sh check

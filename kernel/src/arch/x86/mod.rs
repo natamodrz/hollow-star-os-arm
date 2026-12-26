@@ -10,17 +10,12 @@ pub mod signal;
 
 use core::arch::asm;
 
-use crate::arch::ArchTableInfo;
-
-pub fn init_tables() -> ArchTableInfo {
+/// Descriptor tables of the first CPU. Returns what it uses, for the start messages.
+pub fn init_tables() -> &'static str {
     gdt::init(0);
     idt::init();
     mmu::extend_boot_tables();
-    ArchTableInfo {
-        gdt_entries: gdt::GDT_ENTRIES,
-        idt_entries: 256,
-        mode_str: "32-bit Protected Mode (GDT + 256-gate IDT)",
-    }
+    "32-bit Protected Mode (GDT + 256-gate IDT)"
 }
 
 /// Descriptor tables of secondary CPU `cpu`.

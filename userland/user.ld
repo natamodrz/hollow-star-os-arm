@@ -28,6 +28,8 @@ SECTIONS
         PROVIDE_HIDDEN(__init_array_end = .);
     } :rodata
 
+    /* Also for a program without .data, whose .bss must not begin in the last page of .rodata. */
+    . = ALIGN(4096);
     .data : ALIGN(4096) {
         *(.data .data.*)
         *(.got .got.* .got.plt)

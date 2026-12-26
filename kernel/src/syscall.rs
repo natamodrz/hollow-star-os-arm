@@ -4,9 +4,9 @@ use delta_abi::{
     AUDIO_AC97, AUDIO_HDA, ControllerInfo, DISK_AHCI, DISK_IDE, DISK_RAM, DmaPageInfo,
     FIRMWARE_TABLE, NET_ATHEROS, NET_ATHEROS_FAST, NET_E100, NET_E1000, NET_IGB, NET_RTL8139,
     NET_RTL8169, PCI_DEVICE, PORT_NO_WAIT, POWER_CMD_BUTTON, POWER_CMD_REBOOT, POWER_CMD_SHUTDOWN,
-    PciDeviceInfo, ProcessInfo, SD_REALTEK, SD_STANDARD, SERVICE_FOR_CHILDREN, START_INFO_MAX,
-    SWAP_INFO, SWAP_NEXT, SWAP_START, ScreenInfo, SdMmioInfo, SysCaps, SyscallId, USB_EHCI,
-    USB_OHCI, USB_UHCI, USB_XHCI, UartKind, UartMmioInfo, errno,
+    PciDeviceInfo, ProcessInfo, SD_BOARD, SD_REALTEK, SD_STANDARD, SERVICE_FOR_CHILDREN,
+    START_INFO_MAX, SWAP_INFO, SWAP_NEXT, SWAP_START, ScreenInfo, SdMmioInfo, SysCaps, SyscallId,
+    USB_EHCI, USB_OHCI, USB_UHCI, USB_XHCI, UartKind, UartMmioInfo, errno,
 };
 use hal_core::{Device, DeviceKind, PAGE_SIZE};
 
@@ -265,9 +265,17 @@ fn uart(me: Current, to: usize) -> Result<(), isize> {
     let devices = proc::devices(me.pid);
     let mut serial = devices.iter().filter(|d| d.kind == DeviceKind::Serial);
     let device = serial.next().ok_or(errno::EPERM)?;
+    // The PL011 of ARM boards has registers in memory instead of I/O ports.
+    let (virt_base, kind) = match device.memory {
+        Some((phys, bytes)) => (
+            proc::map_device(me, phys, bytes, Access::Device)?,
+            UartKind::Pl011,
+        ),
+        None => (device.ports[0].start.into(), UartKind::Ns16550IoPort),
+    };
     let info = UartMmioInfo {
-        virt_base: device.ports[0].start.into(),
-        kind: UartKind::Ns16550IoPort as u32,
+        virt_base,
+        kind: kind as u32,
         irq_num: device.irq.into(),
     };
     user::write_value(me.space, to, &info)
@@ -450,6 +458,7 @@ fn screen(me: Current) -> Result<ScreenInfo, isize> {
 fn controller(me: Current, index: usize) -> Result<ControllerInfo, isize> {
     let devices = proc::devices(me.pid);
     let device = devices.iter().nth(index).ok_or(errno::ENODEV)?;
+    let mut irq_num = device.irq.into();
     let (kind, virt_base) = match (device.kind, device.memory) {
         (DeviceKind::Ac97, _) => {
             let [mixer, controller, _] = device.ports.map(|p| usize::from(p.start));
@@ -462,6 +471,10 @@ fn controller(me: Current, index: usize) -> Result<ControllerInfo, isize> {
             proc::map_device(me, phys, bytes, Access::Device)?,
         ),
         (DeviceKind::Pci(_), None) => (PCI_DEVICE, device.ports[0].start.into()),
+        (DeviceKind::BoardCard(khz), Some((phys, bytes))) => {
+            irq_num = khz;
+            (SD_BOARD, proc::map_device(me, phys, bytes, Access::Device)?)
+        }
         (kind, Some((phys, bytes))) => {
             let kind = match kind {
                 DeviceKind::Hda => AUDIO_HDA,
@@ -486,7 +499,7 @@ fn controller(me: Current, index: usize) -> Result<ControllerInfo, isize> {
     Ok(ControllerInfo {
         virt_base,
         kind,
-        irq_num: device.irq.into(),
+        irq_num,
     })
 }
 

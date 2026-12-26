@@ -6,7 +6,7 @@ use crate::arch::ap_boot::ControlRegs;
 
 global_asm!(
     r#"
-/* 0x8070: CR0, CR4 and EFER, written by `install_trampoline`. */
+/* 0x8070: CR0, CR4 and EFER, written by `ap_boot::prepare`. */
 .section .boot, "ax"
 .global ap_entry32
 ap_entry32:

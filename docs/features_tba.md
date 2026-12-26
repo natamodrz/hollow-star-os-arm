@@ -423,13 +423,15 @@ Netbooki (GMA 950 i 3150) nie znają Vulkana, więc dotyczy to zwykłych kompute
 
 | Etap | Zakres | Test | Stan |
 | :--- | :--- | :--- | :--- |
-| **1** | Start jądra: PL011, pamięć (`W^X`), wyjątki, timer, 4 rdzenie | Autotest jądra w `qemu-system-aarch64 -M raspi3b`: wywłaszczanie, budzenie między rdzeniami, dziedziczenie priorytetu | ⬜ |
-| **2** | Programy w EL0: `svc #0`, IPC, `Shm`, sygnały, `fork`, `init`, `drv-serial` dla PL011 | `selftest` i kontrole `init` jak na PC | ⬜ |
-| **3** | Dysk: karta SD (EMMC), DeltaFS, `star>` | Plik zapisany w `star>` jest po restarcie; `./delta.sh smoke` do powłoki | ⬜ |
+| **1** | Start jądra: PL011, pamięć (`W^X`), wyjątki, timer, 4 rdzenie | Autotest jądra w `qemu-system-aarch64 -M raspi3b`: wywłaszczanie, budzenie między rdzeniami, dziedziczenie priorytetu | ✅ QEMU |
+| **2** | Programy w EL0: `svc #0`, IPC, `Shm`, sygnały, `fork`, `init`, `drv-serial` dla PL011 | `selftest` i kontrole `init` jak na PC | ✅ QEMU |
+| **3** | Dysk: karta SD (EMMC), DeltaFS, `star>`; od razu też biblioteka C, Bash, BusyBox i htop | Plik zapisany w `star>` jest po restarcie; `./delta.sh smoke` do powłoki | ✅ QEMU |
 | **4** | Ekran (framebuffer z VideoCore), klawiatura i mysz USB (DWC2), pulpit | Zrzut ekranu z QEMU: okna, Dock, wpisany tekst | ⬜ |
-| **5** | Dźwięk (PWM/HDMI), sieć USB, biblioteka C i porty (Bash, BusyBox, SDL) | `cc-hello`, `cxx-test`, `bash` i pobranie pliku przez `wget` | ⬜ |
+| **5** | Dźwięk (PWM/HDMI), sieć USB, C++ i pozostałe porty (SDL, X11, Neverball) | `cxx-test`, `SdlTest` i pobranie pliku przez `wget` | ⬜ |
 | **6** | Test w `./delta.sh ci`, obraz karty SD, aktualizacje | `ARCH=aarch64 ./delta.sh ci`; obraz startuje w QEMU, potem na płytce | ⬜ |
 | **7** | Pożegnanie Decka | Lista tego, co jest tylko w Decku, i zgoda użytkownika na każdą rzecz osobno | ⬜ |
+
+**Etapy 1–3 (26 grudnia 2026):** działają w QEMU i sprawdza je `ARCH=aarch64 ./delta.sh smoke`: start na 4 rdzeniach, kontrole `init`, programy w Ruście i C (`PosixTest` w całości: `fork`, sygnały, potoki, wątki, zmienny przecinek), Bash, Guardian i plik na karcie, który jest po ponownym starcie. Opis budowy jest w [architecture.md](architecture.md). Obrazu, który startuje na prawdziwej płytce, jeszcze nie ma (etap 6): potrzebuje partycji FAT32 z firmware Raspberry Pi.
 
 Po każdym etapie `./delta.sh check`, `unit` i `smoke` muszą przechodzić także na `x86` i `x86_64`.
 

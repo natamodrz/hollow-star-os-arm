@@ -1,0 +1,9 @@
+[package]
+name = "board-raspi3b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HAL implementation for the BCM2837 of the Raspberry Pi 3 and Zero 2 W (PL011, generic timer, interrupts, mailbox, linker script)"
+
+[dependencies]
+hal-core = { path = "../hal-core" }

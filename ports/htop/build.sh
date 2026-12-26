@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds htop, the interactive list of programs, with tools/delta-cc and ports/ncurses:
 #
-#   ports/htop/build.sh [x86_64|x86] [--pack]
+#   ports/htop/build.sh [x86_64|x86|aarch64] [--pack]
 #
 # The sources are downloaded once to target/ports/downloads (checked with SHA-256). htop reads
 # /proc, which Hollow Star OS lays out as Linux does, so its files for Linux are used; ports/htop/
@@ -13,7 +13,8 @@ PACK="${2:-}"
 case "$ARCH" in
   x86_64) host=x86_64-hollowstar-linux-gnu ;;
   x86|i686) ARCH=x86; host=i686-hollowstar-linux-gnu ;;
-  *) echo "usage: ports/htop/build.sh [x86_64|x86] [--pack]" >&2; exit 2 ;;
+  aarch64) host=aarch64-hollowstar-linux-gnu ;;
+  *) echo "usage: ports/htop/build.sh [x86_64|x86|aarch64] [--pack]" >&2; exit 2 ;;
 esac
 VERSION=3.5.3
 SHA256=a8b164386494cb85bb255a415a3f5f80afe7a0c4491da5d113b3a0f951087e65

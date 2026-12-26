@@ -64,6 +64,12 @@ fn data_is_not_executable() -> bool {
     false
 }
 
+/// Every ARM64 processor has it.
+#[cfg(target_arch = "aarch64")]
+fn data_is_not_executable() -> bool {
+    true
+}
+
 #[cfg(target_arch = "x86_64")]
 fn data_is_not_executable() -> bool {
     const FEATURES: u32 = 0x8000_0001;

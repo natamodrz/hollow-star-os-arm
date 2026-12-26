@@ -4,7 +4,7 @@
 
 //! Memory card readers (`svc.sd`): those that follow the standard of the SD Association, and
 //! Realtek RTS5227. Cards come and go like USB disks, and the file server asks for them in the
-//! same way.
+//! same way. On ARM boards, the card in the slot is the system disk instead (`svc.blk`, disk 0).
 
 mod card;
 mod realtek;
@@ -14,7 +14,7 @@ use card::{Card, Host};
 use core::ptr::{read_volatile, write_volatile};
 use libdelta::delta_abi::{
     ControllerInfo, IpcMessage, MSG_SD_ACK, MSG_SD_FLUSH, MSG_SD_INFO, MSG_SD_READ, MSG_SD_WRITE,
-    SD_REALTEK, SD_STANDARD, SVC_SD, SdIoPacket, errno, pack_msg, unpack_msg,
+    SD_BOARD, SD_REALTEK, SD_STANDARD, SVC_BLK, SVC_SD, SdIoPacket, errno, pack_msg, unpack_msg,
 };
 use libdelta::{
     Result, Shm, port_create, port_recv_timeout, port_reply, println, service_register, sleep,
@@ -34,37 +34,66 @@ const TRIES: usize = 3;
 
 /// Registers that the kernel mapped.
 #[derive(Clone, Copy)]
-pub struct Registers(usize);
+pub struct Registers {
+    base: usize,
+    /// Smaller parts than 32 bits cannot be used alone.
+    whole: bool,
+}
 
 impl Registers {
     pub fn read(self, offset: usize) -> u32 {
         // SAFETY: the kernel mapped all registers of the reader.
-        unsafe { read_volatile((self.0 + offset) as *const u32) }
+        unsafe { read_volatile((self.base + offset) as *const u32) }
     }
 
     pub fn write(self, offset: usize, value: u32) {
         // SAFETY: as above. The reader only gets addresses of DMA pages.
-        unsafe { write_volatile((self.0 + offset) as *mut u32, value) };
+        unsafe { write_volatile((self.base + offset) as *mut u32, value) };
+        if self.whole && offset != sdhci::DATA {
+            // The controller loses the next value if it comes within two clocks of the card, which
+            // are 5 us at first. A read takes about 0.1 us.
+            for _ in 0..60 {
+                self.read(sdhci::STATE);
+            }
+        }
     }
 
     pub fn read_byte(self, offset: usize) -> u8 {
+        if self.whole {
+            return (self.read(offset & !3) >> (offset % 4 * 8)) as u8;
+        }
         // SAFETY: as above.
-        unsafe { read_volatile((self.0 + offset) as *const u8) }
+        unsafe { read_volatile((self.base + offset) as *const u8) }
     }
 
     pub fn write_byte(self, offset: usize, value: u8) {
+        if self.whole {
+            return self.change(offset, 0xFF, value.into());
+        }
         // SAFETY: as above.
-        unsafe { write_volatile((self.0 + offset) as *mut u8, value) };
+        unsafe { write_volatile((self.base + offset) as *mut u8, value) };
     }
 
     pub fn read_half(self, offset: usize) -> u16 {
+        if self.whole {
+            return (self.read(offset & !3) >> (offset % 4 * 8)) as u16;
+        }
         // SAFETY: as above.
-        unsafe { read_volatile((self.0 + offset) as *const u16) }
+        unsafe { read_volatile((self.base + offset) as *const u16) }
     }
 
     pub fn write_half(self, offset: usize, value: u16) {
+        if self.whole {
+            return self.change(offset, 0xFFFF, value.into());
+        }
         // SAFETY: as above.
-        unsafe { write_volatile((self.0 + offset) as *mut u16, value) };
+        unsafe { write_volatile((self.base + offset) as *mut u16, value) };
+    }
+
+    fn change(self, offset: usize, mask: u32, value: u32) {
+        let shift = offset % 4 * 8;
+        let others = self.read(offset & !3) & !(mask << shift);
+        self.write(offset & !3, others | value << shift);
     }
 }
 
@@ -100,9 +129,13 @@ enum AnyHost {
 
 impl AnyHost {
     fn open(info: &ControllerInfo) -> Result<Self> {
-        let registers = Registers(info.virt_base);
+        let registers = Registers {
+            base: info.virt_base,
+            whole: info.kind == SD_BOARD,
+        };
         match info.kind {
-            SD_STANDARD => Sdhci::open(registers).map(Self::Standard),
+            SD_STANDARD => Sdhci::open(registers, None).map(Self::Standard),
+            SD_BOARD => Sdhci::open(registers, Some(info.irq_num)).map(Self::Standard),
             SD_REALTEK => Realtek::open(registers).map(Self::Realtek),
             _ => Err(errno::ENODEV),
         }
@@ -123,6 +156,8 @@ struct Reader {
     card: Option<Card>,
     /// Number of the card for programs. Each new one gets another.
     number: u32,
+    /// The slot with the system disk, which is always number 0.
+    board: bool,
 }
 
 impl Reader {
@@ -135,7 +170,9 @@ impl Reader {
         }
         if self.card.take().is_some() {
             println!("[sd]     Card {} is gone", self.number);
-            sound::play(Sound::Disconnect);
+            if !self.board {
+                sound::play(Sound::Disconnect);
+            }
         }
         let _ = host.power(false);
         if full {
@@ -157,13 +194,17 @@ impl Reader {
         }
         match result {
             Ok(card) => {
-                *last_number += 1;
-                self.number = *last_number;
+                if !self.board {
+                    *last_number += 1;
+                    self.number = *last_number;
+                }
                 let name = core::str::from_utf8(&card.name).unwrap_or("").trim();
                 let mib = card.sectors / 2048;
                 println!("[sd]     Card {}: {name}, {mib} MiB", self.number);
                 self.card = Some(card);
-                sound::play(Sound::Connect);
+                if !self.board {
+                    sound::play(Sound::Connect);
+                }
             }
             Err(code) => println!("[sd]     A card does not answer: error {code}"),
         }
@@ -215,12 +256,18 @@ fn delta_main() -> usize {
 fn serve() -> Result<()> {
     let port = port_create(8)?;
     let mut readers = [const { None }; MAX_READERS];
+    let mut service = SVC_SD;
     let controllers = (0..).map_while(|index| usb_controller(index).ok());
     // All memory is allocated first, because `init` compares free memory.
     for (place, info) in readers.iter_mut().zip(controllers) {
         match AnyHost::open(&info) {
             Ok(host) => {
+                let board = info.kind == SD_BOARD;
+                if board {
+                    service = SVC_BLK;
+                }
                 let name = match host {
+                    AnyHost::Standard(_) if board => "of the board",
                     AnyHost::Standard(_) => "standard",
                     AnyHost::Realtek(_) => "Realtek",
                 };
@@ -230,12 +277,13 @@ fn serve() -> Result<()> {
                     full: false,
                     card: None,
                     number: 0,
+                    board,
                 });
             }
             Err(code) => println!("[sd]     Card reader failed: error {code}"),
         }
     }
-    service_register(SVC_SD, port)?;
+    service_register(service, port)?;
     let mut last_number = 0;
     let mut next_check = 0;
     loop {

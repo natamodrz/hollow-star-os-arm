@@ -17,7 +17,8 @@ const KERNEL_BASE: usize = 0xFFFF_FFFF_8000_0000;
 #[cfg(target_arch = "x86")]
 pub const DIRECT_MAP_BYTES: u64 = 768 * 1024 * 1024;
 
-/// What the boot page tables of `x86_64` map; `arch::x86_64::mmu` widens it to all RAM.
+/// The boot page tables map this (on ARM, as much of it as has something), and the `mmu` of the
+/// architecture widens it to all RAM.
 #[cfg(not(target_arch = "x86"))]
 static DIRECT_MAP: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(4 * 1024 * 1024 * 1024);

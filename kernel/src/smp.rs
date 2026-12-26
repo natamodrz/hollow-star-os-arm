@@ -40,7 +40,7 @@ pub fn start(cpus: &CpuTopology) {
     let period = local.calibration_elapsed() / CALIBRATION_TICKS as u32;
     TIMER_PERIOD.store(period.max(1), Ordering::Relaxed);
 
-    ap_boot::install_trampoline(arch::control_regs());
+    let entry = ap_boot::prepare();
     for &hw_id in &cpus.hw_ids()[1..] {
         // A CPU that fails to start leaves no gap in the numbering.
         let cpu = online();
@@ -49,19 +49,19 @@ pub fn start(cpus: &CpuTopology) {
         };
         HW_IDS[cpu].store(hw_id, Ordering::Relaxed);
         ap_boot::set_target(cpu, stack_top);
-        if !start_one(&local, hw_id, cpu) {
+        if !start_one(&local, hw_id, cpu, entry) {
             // Park it, so that a late start cannot use the next CPU's stack.
             with_irqs_off(|| local.reset_cpu(hw_id));
         }
     }
 }
 
-fn start_one(local: &impl LocalIrq, hw_id: u32, cpu: usize) -> bool {
+fn start_one(local: &impl LocalIrq, hw_id: u32, cpu: usize, entry: u32) -> bool {
     with_irqs_off(|| local.reset_cpu(hw_id));
     wait_ticks(2);
     // Intel asks for a second start request; a CPU that is already running ignores it.
     for _ in 0..2 {
-        with_irqs_off(|| local.start_cpu(hw_id, ap_boot::TRAMPOLINE_PHYS));
+        with_irqs_off(|| local.start_cpu(hw_id, entry));
         let deadline = irq::timer_ticks() + START_TIMEOUT_TICKS / 2;
         while irq::timer_ticks() < deadline {
             if online() > cpu {

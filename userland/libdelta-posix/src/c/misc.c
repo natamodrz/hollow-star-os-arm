@@ -45,6 +45,9 @@ long sysconf(int name) {
     }
 }
 
+/* Weak, because some programs bring their own. */
+__attribute__((weak)) int getpagesize(void) { return 4096; }
+
 /* The terminal edits whole lines and shows what is typed; programs may only ask. */
 #define NEW_SETTINGS                                                                \
     {ICRNL, OPOST | ONLCR, CS8 | CREAD, ISIG | ICANON | ECHO | ECHOE | ECHOCTL,      \

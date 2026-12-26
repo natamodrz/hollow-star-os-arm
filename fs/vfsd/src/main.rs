@@ -293,9 +293,16 @@ fn seed() -> u64 {
     use core::arch::x86::_rdtsc;
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::_rdtsc;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     // SAFETY: reading the time stamp counter has no effect on memory; every supported processor
     // has the instruction.
     let counter = unsafe { _rdtsc() };
+    #[cfg(target_arch = "aarch64")]
+    let counter = {
+        let mut number = [0];
+        libdelta::entropy(&mut number);
+        number[0]
+    };
     counter ^ uptime_ms().rotate_left(32)
 }
 

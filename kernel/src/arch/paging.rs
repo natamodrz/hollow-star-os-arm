@@ -7,29 +7,21 @@
 //! An entry that is not present but not `0` either is a promise: the page is zeroed memory that
 //! comes with the first access ([`EMPTY`]), or it is in the swap file ([`SWAPPED`]).
 
-use core::arch::asm;
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use hal_core::{PAGE_SIZE, PhysAddr};
 
-use super::imp::mmu::{ADDR_MASK, Entry, INDEX_BITS, LEVELS, flush_page, load_root, no_execute};
+use super::code_written;
+use super::imp::mmu::{
+    ADDR_MASK, Entry, INDEX_BITS, LEVELS, entries_added, entry as bits, flush_page, load_root,
+};
+pub use super::imp::mmu::{init_memory_types, physical_end};
 use crate::mem::{phys_to_virt, pmm};
 use crate::swap;
 use crate::sync::IrqSpinLock;
 
-pub const PRESENT: Entry = 1 << 0;
-pub const WRITABLE: Entry = 1 << 1;
-const USER: Entry = 1 << 2;
-/// Normally write-through. [`init_memory_types`] turns it into write-combining.
-const WRITE_COMBINING: Entry = 1 << 3;
-/// Write-through and cache disable.
-const UNCACHED: Entry = 1 << 3 | 1 << 4;
-/// Ignored by the CPU: the frame is shared, so it must outlive this address space.
-const SHARED: Entry = 1 << 9;
-
-/// Set by the CPU when a page is used.
-const ACCESSED: Entry = 1 << 5;
+use bits::{ACCESSED, LINK, NEW, PRESENT, SHARED, USER, WRITABLE, no_execute};
 
 // Entries without `PRESENT`, which the CPU does not read. The access rights are in the bits of
 // `ALLOWS`, and the place in the swap file is where the address of the frame would be.
@@ -62,18 +54,6 @@ pub enum Access {
     Device,
     /// Writable pixels: the CPU collects writes instead of caching them.
     Screen,
-}
-
-impl Access {
-    fn bits(self) -> Entry {
-        match self {
-            Self::ReadOnly => no_execute(),
-            Self::ReadWrite => WRITABLE | no_execute(),
-            Self::Execute => 0,
-            Self::Device => WRITABLE | UNCACHED | no_execute(),
-            Self::Screen => WRITABLE | WRITE_COMBINING | no_execute(),
-        }
-    }
 }
 
 /// What stands in for a page that is not in memory.
@@ -113,43 +93,6 @@ impl Missing {
     /// Whether the program may use the page this way.
     pub fn permits(self, write: bool) -> bool {
         !write || self.access() == Access::ReadWrite
-    }
-}
-
-/// Prepares the calling CPU for [`Access::Screen`]. CPUs without this feature only draw slower.
-pub fn init_memory_types() {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::__cpuid;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::__cpuid;
-
-    const HAS_PAT: u32 = 1 << 16;
-    const PAT: u32 = 0x277;
-    if __cpuid(1).edx & HAS_PAT != 0 {
-        // SAFETY: the CPU has this register. Only the type of entry 1 changes, from write-through
-        // to write-combining, and no page uses it yet.
-        unsafe {
-            asm!("wrmsr", in("ecx") PAT, in("eax") 0x0007_0106, in("edx") 0x0007_0406,
-                 options(nostack, preserves_flags));
-        }
-    }
-}
-
-/// End of the physical addresses that the processor and the page tables know.
-pub fn physical_end() -> u64 {
-    #[cfg(target_arch = "x86")]
-    {
-        1 << 32
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::__cpuid;
-        const SIZES: u32 = 0x8000_0008;
-        let bits = match __cpuid(0x8000_0000).eax >= SIZES {
-            true => __cpuid(SIZES).eax & 0xFF,
-            false => 36,
-        };
-        1 << bits.clamp(32, 52)
     }
 }
 
@@ -205,7 +148,7 @@ impl Space {
     /// [`Self::destroy`] frees the frame unless it is `shared`.
     pub fn map(self, va: usize, frame: PhysAddr, access: Access, shared: bool) -> Option<()> {
         let shared = if shared { SHARED } else { 0 };
-        self.map_bits(va, frame, USER | shared | access.bits())
+        self.map_bits(va, frame, USER | NEW | shared | bits::of(access))
     }
 
     /// Like [`Self::map`], with the bits of the entry besides the address and `PRESENT`.
@@ -222,6 +165,7 @@ impl Space {
             return None;
         }
         *entry = new;
+        entries_added();
         Some(())
     }
 
@@ -236,7 +180,7 @@ impl Space {
             unsafe {
                 if *entry & PRESENT == 0 {
                     let next = pmm::alloc_zeroed_frame()?;
-                    *entry = next.as_u64() as Entry | PRESENT | WRITABLE | USER;
+                    *entry = next.as_u64() as Entry | LINK;
                 }
                 current = (*entry & ADDR_MASK) as usize;
             }
@@ -318,6 +262,24 @@ impl Space {
         Missing::of(unsafe { *self.entry(va).ok()? })
     }
 
+    /// Marks the page at `va` as used, on CPUs that do not do it themselves. `false` if it is not
+    /// in memory.
+    #[cfg(target_arch = "aarch64")]
+    pub fn mark_used(self, va: usize) -> bool {
+        let _guard = TABLES.lock();
+        let Ok(entry) = self.entry(va) else {
+            return false;
+        };
+        // SAFETY: as in `unmap`, and the lock is held.
+        let entry = unsafe { &mut *entry };
+        let present = *entry & PRESENT != 0;
+        if present {
+            *entry |= ACCESSED;
+            entries_added();
+        }
+        present
+    }
+
     /// Puts `frame` where `missing` was. Fails if something else is there by now.
     pub fn fill(self, va: usize, missing: Missing, frame: PhysAddr) -> Option<()> {
         let _guard = TABLES.lock();
@@ -326,8 +288,12 @@ impl Space {
         if *entry != missing.0 {
             return None;
         }
-        let bits = PRESENT | USER | ACCESSED | missing.access().bits();
-        *entry = frame.as_u64() as Entry | bits;
+        let access = missing.access();
+        if access == Access::Execute {
+            code_written(phys_to_virt(frame.as_usize()), PAGE_SIZE);
+        }
+        *entry = frame.as_u64() as Entry | PRESENT | USER | ACCESSED | bits::of(access);
+        entries_added();
         Some(())
     }
 
@@ -452,7 +418,11 @@ impl Space {
                 if let Some(Missing(old)) = Missing::of(*entry) {
                     *entry = old & !ALLOWS | Missing::allows(access);
                 } else if *entry & PRESENT != 0 {
-                    *entry = *entry & (ADDR_MASK | SHARED) | PRESENT | USER | access.bits();
+                    if access == Access::Execute {
+                        code_written(phys_to_virt(frame_of(*entry).as_usize()), PAGE_SIZE);
+                    }
+                    let kept = *entry & (ADDR_MASK | SHARED);
+                    *entry = kept | PRESENT | USER | NEW | bits::of(access);
                     flush_page(start + page * PAGE_SIZE);
                 } else {
                     return None;
@@ -606,13 +576,13 @@ unsafe fn copy_page(from: *const Entry, to: *mut Entry) -> Option<()> {
     let copied = match Missing::of(entry) {
         Some(missing) => missing.place().is_none_or(swap::share).then_some(entry),
         None => pmm::alloc_frame().map(|frame| {
+            let [old, new] = [frame_of(entry), frame].map(|frame| phys_to_virt(frame.as_usize()));
             // SAFETY: both are whole frames; the new one belongs to nobody else yet.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    phys_to_virt(frame_of(entry).as_usize()) as *const u8,
-                    phys_to_virt(frame.as_usize()) as *mut u8,
-                    PAGE_SIZE,
-                );
+                core::ptr::copy_nonoverlapping(old as *const u8, new as *mut u8, PAGE_SIZE);
+            }
+            if entry & no_execute() == 0 {
+                code_written(new, PAGE_SIZE);
             }
             frame.as_u64() as Entry | entry & !ADDR_MASK
         }),

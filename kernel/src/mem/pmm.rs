@@ -10,7 +10,10 @@ use crate::sync::IrqSpinLock;
 /// Maximum physical address tracked by the static bitmap (128 KiB on `x86`, 2 MiB on `x86_64`).
 #[cfg(target_arch = "x86")]
 pub const MAX_PHYS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-#[cfg(not(target_arch = "x86"))]
+/// The biggest ARM boards have 16 GiB. This bitmap (512 KiB) is a part of the image that starts.
+#[cfg(target_arch = "aarch64")]
+pub const MAX_PHYS_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+#[cfg(target_arch = "x86_64")]
 pub const MAX_PHYS_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Devices with 32-bit addresses (AC'97, RTL8139, UHCI, many AHCI and EHCI controllers) reach
 /// only memory below this.

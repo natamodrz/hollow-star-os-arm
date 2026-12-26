@@ -80,7 +80,7 @@ pub fn control(me: Current, [what, a, b, c]: [usize; 4]) -> Result<usize, isize>
     let mut settings = sched::foreign();
     match what {
         // TODO(TBA-15): 32-bit programs, with `int 0x80` and `gs`.
-        FOREIGN_HANDLER | FOREIGN_SWITCH if cfg!(target_arch = "x86") => {
+        FOREIGN_HANDLER | FOREIGN_SWITCH if !cfg!(target_arch = "x86_64") => {
             return Err(errno::ENOSYS);
         }
         FOREIGN_SWITCH => return switch(me, a),

@@ -74,7 +74,11 @@ int __cxa_guard_acquire(uint64_t *guard) {
             return 1;
         }
         while (__atomic_load_n(busy, __ATOMIC_RELAXED) != 0) {
+#ifdef __aarch64__
+            __asm__ volatile("yield");
+#else
             __builtin_ia32_pause();
+#endif
         }
         if (__atomic_load_n(done, __ATOMIC_ACQUIRE) != 0) return 0;
     }

@@ -1710,6 +1710,9 @@ pub const NET_ATHEROS_FAST: u32 = 15;
 /// Realtek RTS5227.
 pub const SD_STANDARD: u32 = 16;
 pub const SD_REALTEK: u32 = 17;
+/// The slot of an ARM board, whose card is the system disk. As [`SD_STANDARD`], but registers are
+/// whole 32-bit numbers, and `irq_num` is the clock of the controller in kHz.
+pub const SD_BOARD: u32 = 18;
 
 /// Audio controller MMIO capability returned to `drv-audio`.
 #[repr(C)]
@@ -2436,13 +2439,16 @@ pub mod signal {
     /// Registers of the program when a signal came, which `SignalReturn` restores. On `x86_64`
     /// the general registers, `rip`, `cs`, `rflags`, `rsp` and `ss` in the order of the kernel's
     /// trap frame; on `x86` `ds`, the `pusha` registers, vector, error code, `eip`, `cs`,
-    /// `eflags`, `esp`, `ss`. Programs only pass its address back.
+    /// `eflags`, `esp`, `ss`; on `aarch64` `x0` to `x30`, `sp`, `pc` and the flags. Programs only
+    /// pass its address back.
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct Frame {
         #[cfg(target_arch = "x86_64")]
         pub registers: [u64; 22],
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        pub registers: [u64; 34],
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         pub registers: [u32; 16],
         /// Blocked signals before the handler.
         pub mask: u32,

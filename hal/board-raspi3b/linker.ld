@@ -1,0 +1,77 @@
+/* Kernel image of the Raspberry Pi 3: the firmware loads kernel8.img at 0x80000, and it runs at
+   KERNEL_BASE + 0x80000 (KERNEL_BASE comes from build.rs). Only the boot code runs at its physical
+   address. */
+ENTRY(_start)
+
+/* The boot page tables map everything from here on as registers of devices. */
+boot_devices_start = 0x3F000000;
+
+PHDRS
+{
+    boot PT_LOAD FLAGS(5); /* R + X */
+    text PT_LOAD FLAGS(5);
+    rodata PT_LOAD FLAGS(4); /* R */
+    data PT_LOAD FLAGS(6); /* R + W */
+}
+
+SECTIONS
+{
+    . = 0x00080000;
+    __kernel_start = . + KERNEL_BASE;
+    __text_start = . + KERNEL_BASE;
+
+    .boot : ALIGN(4096) {
+        KEEP(*(.boot.start))
+        KEEP(*(.boot .boot.*))
+    } :boot
+
+    . = ALIGN(4096) + KERNEL_BASE;
+    .text : AT(ADDR(.text) - KERNEL_BASE) {
+        *(.text .text.*)
+    } :text
+    . = ALIGN(4096);
+    __text_end = .;
+
+    .rodata : AT(ADDR(.rodata) - KERNEL_BASE) {
+        __rodata_start = .;
+        *(.rodata .rodata.*)
+        *(.data.rel.ro .data.rel.ro.*)
+    } :rodata
+    . = ALIGN(4096);
+    __rodata_end = .;
+
+    .data : AT(ADDR(.data) - KERNEL_BASE) {
+        __rw_start = .;
+        *(.data .data.*)
+        *(.got .got.* .got.plt)
+    } :data
+
+    .bss (NOLOAD) : ALIGN(4096) {
+        __bss_start = .;
+        *(.bss.boot)
+        *(.bss .bss.* COMMON)
+        . = ALIGN(16);
+        __bss_end = .;
+    } :data
+
+    .stack (NOLOAD) : ALIGN(4096) {
+        __stack_bottom = .;
+        . += 65536;
+        __stack_top = .;
+    } :data
+
+    . = ALIGN(4096);
+    __kernel_end = .;
+
+    /* Physical addresses for the boot code. */
+    bss_start_phys = __bss_start - KERNEL_BASE;
+    bss_end_phys = __bss_end - KERNEL_BASE;
+    boot_tables_phys = boot_tables - KERNEL_BASE;
+    ap_kernel_root_phys = AP_KERNEL_ROOT - KERNEL_BASE;
+
+    /DISCARD/ : {
+        *(.comment)
+        *(.eh_frame .eh_frame.*)
+        *(.note.GNU-stack)
+    }
+}

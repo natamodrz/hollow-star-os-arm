@@ -10,7 +10,7 @@ const EFER_LMA: u32 = 1 << 10;
 
 global_asm!(
     r#"
-/* 0x8070: CR0, CR4 and EFER, written by `install_trampoline`. */
+/* 0x8070: CR0, CR4 and EFER, written by `ap_boot::prepare`. */
 .section .boot, "ax"
 .code32
 .global ap_entry32

@@ -14,6 +14,7 @@ use crate::timer::Timer;
 pub enum ArchKind {
     X86_32,
     X86_64,
+    Aarch64,
 }
 
 impl ArchKind {
@@ -21,6 +22,7 @@ impl ArchKind {
         match self {
             Self::X86_32 => "x86 (i686 32-bit)",
             Self::X86_64 => "x86_64 (64-bit)",
+            Self::Aarch64 => "aarch64 (ARM64)",
         }
     }
 }
@@ -115,6 +117,9 @@ pub enum DeviceKind {
     /// Readers for memory cards: those of the SD Association's standard, and Realtek RTS5227.
     CardReader,
     RealtekReader,
+    /// The slot of a board that starts from a memory card, with the clock of its controller in kHz.
+    /// It is always there, and its registers can only be used as whole 32-bit numbers.
+    BoardCard(u32),
     /// A PCI device without a built-in driver, for drivers from `/system/Library/Extensions`.
     /// Memory: its first memory BAR. Ports: its first two port BARs.
     Pci(PciId),
@@ -185,7 +190,7 @@ impl DeviceList {
     }
 }
 
-/// Board trait implemented by `hal/board-pc` (and future PC/UEFI board layers).
+/// Board trait implemented by `hal/board-pc` and `hal/board-raspi3b`.
 pub trait Board {
     type Console: SerialConsole;
     type Irq: InterruptController;

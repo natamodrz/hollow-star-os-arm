@@ -6,11 +6,12 @@
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use super::imp::ap::control_regs;
 use crate::arch::paging::Space;
 use crate::mem::phys_to_virt;
 
 /// Conventional-memory page for the trampoline. The PMM never hands out memory below 1 MiB.
-pub const TRAMPOLINE_PHYS: u32 = 0x8000;
+const TRAMPOLINE_PHYS: u32 = 0x8000;
 
 const GDT_OFFSET: usize = 0x40;
 const GDT_PTR_OFFSET: usize = 0x60;
@@ -38,8 +39,10 @@ pub struct ControlRegs {
     pub efer: u32,
 }
 
-/// Writes the trampoline page. Call once, before the first [`set_target`].
-pub fn install_trampoline(regs: ControlRegs) {
+/// Writes the trampoline page and returns its physical address. Call once, before the first
+/// [`set_target`].
+pub fn prepare() -> u32 {
+    let regs = control_regs();
     AP_ROOT.store(Space::kernel().as_raw(), Ordering::Relaxed);
 
     let gdt_ptr = (TRAMPOLINE_PHYS as usize + GDT_PTR_OFFSET) as u16;
@@ -81,6 +84,7 @@ pub fn install_trampoline(regs: ControlRegs) {
         let regs = [regs.cr0 as u32, regs.cr4 as u32, regs.efer];
         core::ptr::write_unaligned(page.add(REGS_OFFSET).cast(), regs);
     }
+    TRAMPOLINE_PHYS
 }
 
 /// Sets the CPU number and stack the next started AP will use.

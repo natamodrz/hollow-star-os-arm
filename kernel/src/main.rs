@@ -2,7 +2,7 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! Delta Kernel — dual-arch (`x86` 32-bit `i686` + `x86_64` 64-bit) microkernel entry point.
+//! Delta Kernel — entry point of the microkernel for `x86` (32-bit `i686`), `x86_64` and `aarch64`.
 
 mod arch;
 mod board;
@@ -31,10 +31,7 @@ use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use hal_core::{
-    Board, BootInfo, BootProtocol, DeviceList, InterruptController, MemoryKind, SerialConsole,
-    Timer,
-};
+use hal_core::{Board, DeviceList, InterruptController, MemoryKind, SerialConsole, Timer};
 
 use crate::mem::{HIGHER_HALF_OFFSET, KernelLayout, pmm};
 use crate::sched::Priority;
@@ -52,24 +49,23 @@ static DRV_RTC: &[u8] = include_bytes!(env!("PROGRAM_DRV_RTC"));
 static DESKTOP: &[u8] = include_bytes!(env!("PROGRAM_DESKTOP"));
 static INIT: &[u8] = include_bytes!(env!("PROGRAM_INIT"));
 
-/// Kernel entry point called from `arch::x86::boot` or `arch::x86_64::boot`.
+/// Kernel entry point called from `boot` of the architecture. PCs get the numbers of the Multiboot
+/// bootloader, ARM boards 0 and the address of the device tree.
 ///
 /// # Safety
 ///
 /// Must be entered only once on the bootstrap CPU after `.bss` zeroing, valid
-/// kernel stack setup, and (for `x86_64`) long-mode identity paging activation.
+/// kernel stack setup, and (for `x86_64` and `aarch64`) activation of the boot page tables.
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_magic: usize, boot_info_addr: usize) -> ! {
-    // SAFETY: `boot_magic` and `boot_info_addr` come directly from the Multiboot1/2 bootloader.
-    let boot_info = unsafe { BootInfo::from_multiboot(boot_magic as u32, boot_info_addr) }
-        .unwrap_or_else(|_| BootInfo::empty(BootProtocol::Unknown));
+    let boot_info = board::boot_info(boot_magic, boot_info_addr);
 
     let mut active_board = board::init(boot_info);
     let info = active_board.info();
     let layout = KernelLayout::from_linker();
     // The board has read all firmware tables by now.
     let arch_tables = arch::init_tables();
-    let fpu_sse = arch::fpu::init_bsp();
+    let fpu = arch::fpu::init_bsp();
 
     let total_ram_mib = boot_info.total_usable_ram_bytes() / (1024 * 1024);
     let usable_regions = boot_info
@@ -143,17 +139,10 @@ pub extern "C" fn kernel_main(boot_magic: usize, boot_info_addr: usize) -> ! {
         );
         if let Some(rsdp) = info.rsdp_phys {
             let _ = writeln!(out, "[acpi]   RSDP found at PA {:#x}", rsdp);
-        } else {
+        } else if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
             let _ = writeln!(out, "[acpi]   RSDP not found (legacy PC mode)");
         }
-        let _ = writeln!(
-            out,
-            "[arch]   {} (GDT={} entries, IDT={} gates, FPU={})",
-            arch_tables.mode_str,
-            arch_tables.gdt_entries,
-            arch_tables.idt_entries,
-            if fpu_sse { "x87+SSE" } else { "x87" }
-        );
+        let _ = writeln!(out, "[arch]   {arch_tables}, FPU={fpu}");
     }
 
     // M2 Step 1: Initialize 4 KiB PMM & verify alloc/free round-trip.
@@ -189,7 +178,7 @@ pub extern "C" fn kernel_main(boot_magic: usize, boot_info_addr: usize) -> ! {
         let mut out = tee.writer();
         let _ = writeln!(
             out,
-            "[mmu]    Paging active (CR3={:#x}, 4K={}, 2M={}, NX={})",
+            "[mmu]    Paging active (root={:#x}, 4K={}, 2M={}, NX={})",
             mmu_cfg.root_phys.as_u64(),
             mmu_cfg.pages_mapped_4k,
             mmu_cfg.blocks_mapped_2m,
@@ -208,7 +197,8 @@ pub extern "C" fn kernel_main(boot_magic: usize, boot_info_addr: usize) -> ! {
         }
     }
 
-    // M2 Step 3: Remap 8259 PIC (vectors 32..=47), arm 100 Hz PIT timer, unmask IRQ0 & test ticks.
+    // M2 Step 3: Interrupt controller (PCs: 8259 PIC, vectors 32..=47) and the 100 Hz board timer
+    // (PCs: PIT), which is IRQ 0 everywhere.
     active_board.irq_controller().init();
     active_board.timer().arm_periodic_hz(irq::TIMER_HZ);
     active_board.irq_controller().enable_irq(0);
@@ -220,7 +210,7 @@ pub extern "C" fn kernel_main(boot_magic: usize, boot_info_addr: usize) -> ! {
         spins += 1;
     }
     let ticks = irq::timer_ticks();
-    assert!(ticks >= 3, "100 Hz PIT timer IRQ0 failed to fire");
+    assert!(ticks >= 3, "the 100 Hz timer (IRQ 0) failed to fire");
     let timer_hz = active_board.timer().frequency_hz();
 
     {
@@ -228,8 +218,10 @@ pub extern "C" fn kernel_main(boot_magic: usize, boot_info_addr: usize) -> ! {
         let mut out = tee.writer();
         let _ = writeln!(
             out,
-            "[irq]    PIC remapped (0x20..0x2F); PIT Timer={} Hz, ticks={}",
-            timer_hz, ticks
+            "[irq]    {} Timer={} Hz, ticks={}",
+            board::TIMER,
+            timer_hz,
+            ticks
         );
         let _ = writeln!(
             out,
@@ -326,7 +318,11 @@ pub extern "C" fn kernel_main(boot_magic: usize, boot_info_addr: usize) -> ! {
     sched::exit()
 }
 
+/// Starts a driver. Those that an architecture does not have are empty, see `build.rs`.
 fn start(name: &str, program: &[u8], priority: Priority, devices: DeviceList) {
+    if program.is_empty() {
+        return;
+    }
     if let Err(code) = proc::spawn(name.as_bytes(), program, 0, priority, devices) {
         panic!("{name} did not start: error {code}");
     }

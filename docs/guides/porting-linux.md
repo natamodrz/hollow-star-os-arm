@@ -21,7 +21,7 @@ apps/hello-c/
 `compile_c` (in `userland/build_support.rs`) compiles the given files and the C parts of the
 library (`userland/libdelta-posix/src/c/*.c`) with
 `-ffreestanding -nostdlibinc -fPIE -mgeneral-regs-only -I userland/libdelta-posix/include`, for
-`x86_64-unknown-none-elf` or `i686-unknown-none-elf`, and links the objects into the program.
+`x86_64-unknown-none-elf`, `i686-unknown-none-elf` or `aarch64-unknown-none-elf`, and links the objects into the program.
 `DELTA_CC` chooses another clang.
 
 `libdelta-posix` starts `main` with `argc`, `argv` and `envp` taken from the start page of the
@@ -35,6 +35,7 @@ Makefiles and configure scripts call `cc`. Give them `tools/delta-cc` instead:
 ```bash
 tools/delta-cc -O2 -o target/hello ports/cc-hello/hello.c            # x86_64
 DELTA_ARCH=x86 tools/delta-cc -O2 -o target/hello32 ports/cc-hello/hello.c
+DELTA_ARCH=aarch64 tools/delta-cc -O2 -o target/hello-arm ports/cc-hello/hello.c
 make CC="$PWD/tools/delta-cc" AR="$(rustc --print sysroot)/lib/rustlib/*/bin/llvm-ar"
 ```
 

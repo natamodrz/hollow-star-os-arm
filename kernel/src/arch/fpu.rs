@@ -38,11 +38,12 @@ impl FpuState {
 
 /// Detects FPU/SSE capabilities on the BSP and enables hardware FPU/SSE in `CR0`/`CR4`.
 /// Must be called before secondary CPUs are started so APs inherit the updated `CR0`/`CR4`.
-pub fn init_bsp() -> bool {
+/// Returns the name for the start messages.
+pub fn init_bsp() -> &'static str {
     let fxsr_sse = detect_fxsr_sse();
     HAS_FXSR.store(fxsr_sse, Ordering::Release);
     init_cpu();
-    fxsr_sse
+    if fxsr_sse { "x87+SSE" } else { "x87" }
 }
 
 /// Enables FPU/SSE in `CR0`/`CR4` and initializes clean x87/MXCSR registers on the calling CPU.

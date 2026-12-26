@@ -17,7 +17,12 @@ const CAP_INDEX_BITS: usize = 9;
 const MAX_SERVICES: usize = 32;
 /// A thread makes one call at a time.
 const MAX_CALLS: usize = MAX_THREADS;
-const IRQ_LINES: usize = 16;
+/// IRQs that drivers may have: those of the PIC in PCs, or of the BCM2837.
+pub const IRQ_LINES: usize = if cfg!(target_arch = "aarch64") {
+    64
+} else {
+    16
+};
 pub const MAX_NAME: usize = 32;
 
 pub type Wake<'a> = &'a mut dyn FnMut(ThreadId);

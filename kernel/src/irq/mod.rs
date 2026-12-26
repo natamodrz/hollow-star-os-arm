@@ -6,6 +6,8 @@ use hal_core::{InterruptController, LocalIrq, Timer};
 
 use crate::{arch, board, ipc, power, sched};
 
+/// Vector of IRQ 0, the board timer. The other IRQs follow.
+pub const FIRST_LINE: u8 = 32;
 /// Timer of secondary CPUs. The boot CPU is driven by the board timer (IRQ 0).
 pub const VECTOR_LOCAL_TIMER: u8 = 240;
 /// Sent by another CPU that made a thread ready.
@@ -28,11 +30,11 @@ pub fn handle_vector(vector: u8) {
             acknowledge_local();
             sched::preempt();
         }
-        _ => handle_irq(vector.wrapping_sub(32)),
+        _ => handle_irq(vector.wrapping_sub(FIRST_LINE)),
     }
 }
 
-/// Handles hardware IRQ `irq` (`0..=15`).
+/// Handles hardware IRQ `irq`.
 fn handle_irq(irq: u8) {
     if irq != 0 {
         // Stays masked until the driver has handled the interrupt and acknowledged it.

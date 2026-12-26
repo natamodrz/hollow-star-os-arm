@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds what tools/delta-cc links against, for one architecture:
-#   tools/delta-sysroot.sh x86_64|x86
+#   tools/delta-sysroot.sh x86_64|x86|aarch64
 # Result: target/delta-sysroot/<arch>/lib/libc.a (libdelta-posix: Rust and C part, libdelta, core),
 # empty libm.a, libpthread.a, librt.a, libcrypt.a, libutil.a for build scripts that ask for them,
 # and include/ (the headers of libdelta-posix).
@@ -11,7 +11,8 @@ arch="${1:-x86_64}"
 case "$arch" in
   x86_64) target=x86_64-unknown-none; clang_target=(--target=x86_64-unknown-none-elf -mno-red-zone) ;;
   x86|i686) arch=x86; target=i686-unknown-none; clang_target=(--target=i686-unknown-none-elf -march=i686) ;;
-  *) echo "usage: tools/delta-sysroot.sh x86_64|x86" >&2; exit 2 ;;
+  aarch64|arm64) arch=aarch64; target=aarch64-unknown-none; clang_target=(--target=aarch64-unknown-none-elf -march=armv8-a) ;;
+  *) echo "usage: tools/delta-sysroot.sh x86_64|x86|aarch64" >&2; exit 2 ;;
 esac
 spec=(--target "$target")
 [ "$arch" = x86 ] && spec=(--target targets/i686-unknown-none.json -Z json-target-spec)

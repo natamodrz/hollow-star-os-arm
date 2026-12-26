@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds GNU Bash 5.2.37 for Hollow Star OS with tools/delta-cc.
 #
-#   ports/bash/build.sh [x86_64|x86] [--pack]
+#   ports/bash/build.sh [x86_64|x86|aarch64] [--pack]
 #
 # The sources are downloaded once to target/ports/downloads (checked with SHA-256) and built in
 # target/ports/bash-<arch>/. The program is target/ports/bash-<arch>/bash and goes to
@@ -45,6 +45,7 @@ tools/delta-sysroot.sh "$ARCH" > /dev/null
 llvm="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin"
 host=x86_64-pc-elf
 [ "$ARCH" = x86 ] && host=i686-pc-elf
+[ "$ARCH" = aarch64 ] && host=aarch64-pc-elf
 export DELTA_ARCH="$ARCH"
 (
   cd "$work"

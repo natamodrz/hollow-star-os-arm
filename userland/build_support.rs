@@ -127,6 +127,7 @@ pub fn compile_library(folder: &str, names: &[&str]) {
 fn compile_object(source: &Path, name: &str, include: &Path, flags: &[&str]) {
     let target = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("x86") => ["--target=i686-unknown-none-elf", "-march=i686"],
+        Ok("aarch64") => ["--target=aarch64-unknown-none-elf", "-march=armv8-a"],
         _ => ["--target=x86_64-unknown-none-elf", "-mno-red-zone"],
     };
     println!("cargo:rerun-if-changed={}", source.display());

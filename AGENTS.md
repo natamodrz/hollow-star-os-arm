@@ -7,7 +7,8 @@
 - **Primary Architecture Targets:**
   1. **`x86` (32-bit `i686` via `targets/i686-unknown-none.json`):** Classic netbooks and legacy laptops (Intel Atom N270/N280/N450 32-bit, Celeron M, Pentium M, VIA C7, Eee PC / Aspire One / NC10, `256 MiB – 2 GiB` RAM, BIOS/Multiboot + IA-32 UEFI).
   2. **`x86_64` (64-bit `x86_64-unknown-none`):** normal amd64 desktops and laptops, 64-bit netbooks and dual-core PCs (Atom N450/N550/D525, Core 2 Duo, early Core i3/i5, `512 MiB – 8+ GiB` RAM, BIOS/Multiboot2 + UEFI).
-- **Portability Rule:** Never hardcode PC/board-specific I/O ports, PIC/APIC, or MMIO addresses inside `kernel/`. Always go through `hal-core` traits and `hal/board-pc` (or future board/ACPI abstractions).
+  3. **`aarch64` (in progress, TBA-26 in `docs/features_tba.md`):** the same system for the Raspberry Pi 3 and Zero 2 W, to replace Hollow Star OS Deck. Build and test with `ARCH=aarch64 ./delta.sh check|smoke`. Code for PCs only needs `#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]`.
+- **Portability Rule:** Never hardcode PC/board-specific I/O ports, PIC/APIC, or MMIO addresses inside `kernel/`. Always go through `hal-core` traits and `hal/board-pc`, `hal/board-raspi3b` (or future board/ACPI abstractions).
 
 ## Core Architecture & Distinguishing Pillars
 1. **Delta Kernel (`kernel/`, Ring 0):** Minimal trusted computing base:

@@ -1,7 +1,7 @@
 //! Blocking IPC on top of `ipc-core`.
 
 use delta_abi::{IpcMessage, SVC_GUARDIAN, SVC_UART, errno};
-use ipc_core::Ipc;
+use ipc_core::{IRQ_LINES, Ipc};
 
 use crate::proc::Current;
 use crate::sync::IrqSpinLock;
@@ -145,7 +145,7 @@ fn own_irq(me: Current, irq: usize) -> Result<u8, isize> {
     let devices = proc::devices(me.pid);
     let mut own = devices.iter().map(|d| d.irq);
     // 0 is the timer. Devices without a line report 0 or 255.
-    own.find(|own| usize::from(*own) == irq && (1..16).contains(&irq))
+    own.find(|own| usize::from(*own) == irq && (1..IRQ_LINES).contains(&irq))
         .ok_or(errno::EPERM)
 }
 
