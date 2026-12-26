@@ -48,6 +48,7 @@ Plan funkcji po kamieniach milowych z [MILESTONES.md](MILESTONES.md). Dokument p
 | **TBA-23** | Vulkan | TBA-2 | Programy i gry z Vulkanem działają na kartach, które go znają | 🟡 Częściowo |
 | **TBA-24** | Sterowniki z paczek | TBA-18 | Sterowniki spoza projektu instaluje się jak programy, bez zmian w jądrze | 🟡 Częściowo |
 | **TBA-25** | NVIDIA GeForce 9600 GT | TBA-24 | Obraz i przyspieszenie 2D na karcie 9600 GT 512 MB | ⬜ Później |
+| **TBA-26** | hsOS-arm | M6 | Ten sam system na ARM64 (Raspberry Pi 3 i Zero 2 W) zamiast osobnego Decka | 🟡 W toku |
 
 Stan sprawdzony 15 grudnia 2026 (wersja 0.7.105). Etapy **TBA-3** i **TBA-14** są gotowe; pozostałe są w toku lub czekają na testy na fizycznym sprzęcie.
 
@@ -411,3 +412,27 @@ Netbooki (GMA 950 i 3150) nie znają Vulkana, więc dotyczy to zwykłych kompute
 - **Vulkan:** ta karta nie zna Vulkana (tylko OpenGL 3.3), więc programy z Vulkanem działają na niej programowo (`userland/libvulkan`).
 - **Sterownik:** z paczki (TBA-24), w `hollow-star-drivers`: najpierw ustawienie trybu obrazu i duża rozdzielczość, potem kopiowanie i wypełnianie prostokątów (2D). Wiedza o rejestrach z dokumentacji projektu nouveau i envytools (licencja MIT); nie kopiować kodu GPL-2.0.
 - **Gotowe, gdy:** pulpit działa na tej karcie w natywnej rozdzielczości monitora.
+
+## TBA-26 — hsOS-arm
+
+**Stan:** 🟡 W toku (prośba użytkownika z 26 grudnia 2026). hsOS-arm to ten sam system co na PC, zbudowany dla ARM64, a nie kopia źródeł. Ma zastąpić Hollow Star OS Deck, a później być podstawą dla hsOS-mobile.
+
+- **Trzecia architektura:** `kernel/src/arch/aarch64` obok `x86` i `x86_64`, płytka w `hal/board-raspi3b`, budowanie przez `ARCH=aarch64 ./delta.sh …`. `ARCH=all` to nadal tylko `x86` i `x86_64`, dopóki etap 6 nie jest gotowy.
+- **Co skąd:** część sprzętowa (start, MMU, wyjątki, timer, rdzenie, sterowniki płytki) z Decka, cała reszta stąd. Zmiana w systemie działa więc od razu na obu rodzajach komputerów.
+- **Bez `lin-compat`** (tylko `x86_64`), `board-pc` i sterowników PC. `compat-arm64` też nie jest tu potrzebny do uruchamiania programów: ARM64 działa wprost na procesorze.
+
+| Etap | Zakres | Test | Stan |
+| :--- | :--- | :--- | :--- |
+| **1** | Start jądra: PL011, pamięć (`W^X`), wyjątki, timer, 4 rdzenie | Autotest jądra w `qemu-system-aarch64 -M raspi3b`: wywłaszczanie, budzenie między rdzeniami, dziedziczenie priorytetu | ⬜ |
+| **2** | Programy w EL0: `svc #0`, IPC, `Shm`, sygnały, `fork`, `init`, `drv-serial` dla PL011 | `selftest` i kontrole `init` jak na PC | ⬜ |
+| **3** | Dysk: karta SD (EMMC), DeltaFS, `star>` | Plik zapisany w `star>` jest po restarcie; `./delta.sh smoke` do powłoki | ⬜ |
+| **4** | Ekran (framebuffer z VideoCore), klawiatura i mysz USB (DWC2), pulpit | Zrzut ekranu z QEMU: okna, Dock, wpisany tekst | ⬜ |
+| **5** | Dźwięk (PWM/HDMI), sieć USB, biblioteka C i porty (Bash, BusyBox, SDL) | `cc-hello`, `cxx-test`, `bash` i pobranie pliku przez `wget` | ⬜ |
+| **6** | Test w `./delta.sh ci`, obraz karty SD, aktualizacje | `ARCH=aarch64 ./delta.sh ci`; obraz startuje w QEMU, potem na płytce | ⬜ |
+| **7** | Pożegnanie Decka | Lista tego, co jest tylko w Decku, i zgoda użytkownika na każdą rzecz osobno | ⬜ |
+
+Po każdym etapie `./delta.sh check`, `unit` i `smoke` muszą przechodzić także na `x86` i `x86_64`.
+
+- **Do sprawdzenia na płytce:** QEMU nie pokaże błędów pamięci podręcznej (kod programu wczytany do pamięci, bufory DMA) ani prawdziwego czasu startu rdzeni. Etapy sprawdzone tylko w QEMU mają to w stanie.
+- **Programy z Decka:** te same `delta-abi` i `svc #0`, więc `.hsapp` z Decka powinny działać bez tłumaczenia. Różnice sprawdza etap 4.
+- **Gotowe, gdy:** Raspberry Pi 3 lub Zero 2 W startuje z karty SD do pulpitu z oknami, dźwiękiem i siecią, a Deck nie jest już do niczego potrzebny.
