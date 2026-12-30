@@ -5,7 +5,8 @@
 use core::mem::{MaybeUninit, size_of};
 
 use delta_abi::{
-    ControllerInfo, DmaPageInfo, IpcMessage, ScreenInfo, SdMmioInfo, SysCaps, UartMmioInfo, errno,
+    ControllerInfo, DmaPageInfo, IpcMessage, PciRequest, ScreenInfo, SdMmioInfo, SysCaps,
+    UartMmioInfo, errno,
 };
 use hal_core::PAGE_SIZE;
 
@@ -35,12 +36,16 @@ unsafe impl Plain for ScreenInfo {}
 unsafe impl Plain for DmaPageInfo {}
 // SAFETY: as above.
 unsafe impl Plain for ControllerInfo {}
+// SAFETY: four u32 and two u64 fields, no padding, every bit pattern valid.
+unsafe impl Plain for PciRequest {}
 // SAFETY: an integer.
 unsafe impl Plain for usize {}
 // SAFETY: an integer.
 unsafe impl Plain for u32 {}
 // SAFETY: an array of integers has no padding, and every bit pattern is valid.
 unsafe impl Plain for [u64; 8] {}
+// SAFETY: an array of integers has no padding, and every bit pattern is valid.
+unsafe impl Plain for [u64; 3] {}
 // SAFETY: an array of integers has no padding, and every bit pattern is valid.
 unsafe impl Plain for [u32; 2] {}
 // SAFETY: an array of integers has no padding, and every bit pattern is valid.

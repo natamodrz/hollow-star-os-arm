@@ -9,6 +9,7 @@
 
 mod mailbox;
 mod net;
+mod news;
 mod worker;
 
 use core::fmt::Write;
@@ -110,6 +111,7 @@ fn handle(
         return Some(match msg.tag {
             MSG_VFS_STAT => {
                 packet.size = CHANGES.load(Ordering::Relaxed);
+                packet.shm_id = packet.size.into();
                 packet.is_dir = 1;
                 Ok(())
             }
@@ -188,7 +190,9 @@ fn free_name(drives: &[Drive; DRIVES], user: u32, wish: &str) -> Result<Name> {
 
 /// Closes the drives of accounts that have logged out.
 fn close_foreign(drives: &[Drive; DRIVES]) {
-    if MAILBOXES.iter().all(|mailbox| mailbox.state() != OPEN) {
+    if drives.iter().all(|drive| !drive.started)
+        || MAILBOXES.iter().all(|mailbox| mailbox.state() != OPEN)
+    {
         return;
     }
     let Ok(users) = fs::read_part("/proc/users", 0, 256) else {

@@ -1,15 +1,15 @@
 //! Windows on the desktop (`svc.desktop`).
 
 use libdelta::delta_abi::{
-    CLIP_DRAGGED, CLIPBOARD_SIZE, DESKTOP_BACKGROUND, DESKTOP_BORDERLESS, DESKTOP_GAME_MODE,
-    DESKTOP_GUARDIAN, DESKTOP_HIDDEN, DESKTOP_ON_TOP, DESKTOP_POLL_HAND, DESKTOP_POLL_HOVER,
-    DESKTOP_POLL_LOCK, DESKTOP_POLL_TEXT, DESKTOP_POLL_WAIT, DESKTOP_RESIZABLE, DESKTOP_SIDE_SHIFT,
-    DesktopPacket, KeyCode, LAUNCH_ERROR, MSG_DESKTOP_CLIP_GET, MSG_DESKTOP_CLIP_SET,
-    MSG_DESKTOP_CONNECT, MSG_DESKTOP_DRAG, MSG_DESKTOP_EXIT_TO_SHELL, MSG_DESKTOP_LAUNCH,
-    MSG_DESKTOP_MOVE, MSG_DESKTOP_NOTIFY, MSG_DESKTOP_POLL_KEY, MSG_DESKTOP_POWER,
-    MSG_DESKTOP_PRESENT, MSG_DESKTOP_REFRESH_CFG, MSG_DESKTOP_SET_MENU, MSG_DESKTOP_TRAY_POLL,
-    MSG_DESKTOP_TRAY_REMOVE, MSG_DESKTOP_TRAY_SET, NOTIFY_ACTION, NOTIFY_INFO, NOTIFY_MAX_TEXT,
-    SVC_DESKTOP, errno, pack_msg, unpack_msg,
+    CLIP_DRAGGED, CLIPBOARD_SIZE, DESKTOP_ASKS_CLOSE, DESKTOP_BACKGROUND, DESKTOP_BORDERLESS,
+    DESKTOP_GAME_MODE, DESKTOP_GUARDIAN, DESKTOP_HIDDEN, DESKTOP_ON_TOP, DESKTOP_POLL_HAND,
+    DESKTOP_POLL_HOVER, DESKTOP_POLL_LOCK, DESKTOP_POLL_MEDIA, DESKTOP_POLL_TEXT,
+    DESKTOP_POLL_WAIT, DESKTOP_RESIZABLE, DESKTOP_SIDE_SHIFT, DesktopPacket, KeyCode, LAUNCH_ERROR,
+    MSG_DESKTOP_CLIP_GET, MSG_DESKTOP_CLIP_SET, MSG_DESKTOP_CONNECT, MSG_DESKTOP_DRAG,
+    MSG_DESKTOP_EXIT_TO_SHELL, MSG_DESKTOP_LAUNCH, MSG_DESKTOP_MOVE, MSG_DESKTOP_NOTIFY,
+    MSG_DESKTOP_POLL_KEY, MSG_DESKTOP_POWER, MSG_DESKTOP_PRESENT, MSG_DESKTOP_REFRESH_CFG,
+    MSG_DESKTOP_SET_MENU, MSG_DESKTOP_TRAY_POLL, MSG_DESKTOP_TRAY_REMOVE, MSG_DESKTOP_TRAY_SET,
+    NOTIFY_ACTION, NOTIFY_INFO, NOTIFY_MAX_TEXT, SVC_DESKTOP, errno, pack_msg, unpack_msg,
 };
 use libdelta::{Result, Shm, exit, port_call, service_lookup, uptime_ms};
 
@@ -139,6 +139,8 @@ pub struct Window {
     pub place: (i32, i32),
     pub reports_close: bool,
     pointer_locked: bool,
+    /// Gets [`KeyCode::Media`] as [`Event::Key`], also in the background.
+    pub media_keys: bool,
 }
 
 impl Window {
@@ -167,6 +169,12 @@ impl Window {
     /// Like [`Self::open`], for programs that react to [`Event::Resize`].
     pub fn resizable(title: &str, width: usize, height: usize) -> Result<Self> {
         Self::connect(title, width, height, DESKTOP_RESIZABLE)
+    }
+
+    /// Like [`Self::resizable`], for programs that decide themselves whether they close: the ×
+    /// gives them [`KeyCode::CloseWindow`]. When the account leaves, they end as others do.
+    pub fn asking(title: &str, width: usize, height: usize) -> Result<Self> {
+        Self::connect(title, width, height, DESKTOP_RESIZABLE | DESKTOP_ASKS_CLOSE)
     }
 
     /// Like [`Self::open`], but the window stays above the others.
@@ -239,6 +247,7 @@ impl Window {
             place: (-1, -1),
             reports_close: false,
             pointer_locked: false,
+            media_keys: false,
             menu_bar: MenuBar {
                 port,
                 menus: 0,
@@ -413,7 +422,12 @@ impl Window {
         } else {
             0
         };
-        let flags = wait | pointer | DESKTOP_POLL_HOVER | lock;
+        let media = if self.media_keys {
+            DESKTOP_POLL_MEDIA
+        } else {
+            0
+        };
+        let flags = wait | pointer | DESKTOP_POLL_HOVER | lock | media;
         let reply = match call(self.port, MSG_DESKTOP_POLL_KEY, flags, &request) {
             Ok(reply) => reply,
             Err(_) if self.reports_close => return Some(Event::Close),
@@ -666,6 +680,8 @@ pub enum TrayEvent {
     Settings,
     /// Hardware volume key pressed (`VOLUME_MUTE`, `VOLUME_DOWN`, `VOLUME_UP`).
     Volume(u8),
+    /// The brightness of the screen has changed (percent).
+    Brightness(u8),
     /// Desktop shortcut forwarded to tray applets (e.g. `'e'` for `Super+E`).
     SuperLetter(char),
     /// The user logged out; session applets should exit cleanly.
@@ -769,6 +785,7 @@ impl TrayIcon {
             KeyCode::MenuAction => Some(TrayEvent::Menu(reply.arg as usize)),
             KeyCode::Settings => Some(TrayEvent::Settings),
             KeyCode::Volume => Some(TrayEvent::Volume(reply.height as u8)),
+            KeyCode::Brightness => Some(TrayEvent::Brightness(reply.height as u8)),
             KeyCode::SuperLetter => Some(TrayEvent::SuperLetter(reply.height as u8 as char)),
             KeyCode::SessionEnd => Some(TrayEvent::SessionEnd),
             _ => None,

@@ -9,11 +9,13 @@ use crate::proc::{Current, SHM_AREA};
 use crate::swap;
 use crate::sync::IrqSpinLock;
 
-const MAX_REGIONS: usize = 224;
+/// Large programs for Linux run on 64-bit computers only.
+const WIDE: bool = cfg!(target_pointer_width = "64");
+const MAX_REGIONS: usize = if WIDE { 2048 } else { 224 };
 /// Processes per region.
-const MAX_PEERS: usize = 8;
+const MAX_PEERS: usize = if WIDE { 24 } else { 8 };
 /// Mappings per region. A process has more than one after the region has grown.
-const MAX_MAPPINGS: usize = 12;
+const MAX_MAPPINGS: usize = if WIDE { 32 } else { 12 };
 /// 128 MiB, enough to unpack photos of 24 million points.
 const MAX_PAGES: usize = 32_768;
 const FRAMES_PER_LIST_PAGE: usize = PAGE_SIZE / size_of::<u32>();
@@ -28,6 +30,8 @@ struct Region {
     /// Processes besides the owner that may map the region.
     allowed: [u64; MAX_PEERS],
     mappings: [Option<Mapping>; MAX_MAPPINGS],
+    /// Physical frame numbers were handed to a PCI device for DMA; frames stay pinned in RAM.
+    dma_pinned: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -37,7 +41,7 @@ struct Mapping {
     /// Fewer than the region has if it has grown since.
     pages: usize,
     /// How often the process has mapped it. It stays until it was unmapped as often, so that a server
-    /// can use one region for two requests.
+    /// can use one region for two requests. With 0 it is gone, but some CPU may still know its pages.
     count: u32,
 }
 
@@ -63,6 +67,7 @@ static TABLE: IrqSpinLock<Table> = IrqSpinLock::new(Table {
         frames: FrameList { list: 0, len: 0 },
         allowed: [0; MAX_PEERS],
         mappings: [None; MAX_MAPPINGS],
+        dma_pinned: false,
     }; MAX_REGIONS],
     last_id: 0,
 });
@@ -146,6 +151,7 @@ pub fn create(me: Current, bytes: usize) -> Result<(usize, usize), isize> {
                 frames,
                 allowed: [0; MAX_PEERS],
                 mappings: [None; MAX_MAPPINGS],
+                dma_pinned: false,
             };
             region.mappings[0] = Some(Mapping {
                 pid: me.pid,
@@ -247,8 +253,9 @@ fn map_part(me: Current, id: usize, at: usize, pages: usize) -> Result<(usize, u
         return Err(errno::EINVAL);
     }
     let mut mappings = region.mappings.iter_mut().flatten();
-    let fits =
-        |m: &&mut Mapping| m.pid == me.pid && m.pages == pages && (at == 0 || m.address == at);
+    let fits = |m: &&mut Mapping| {
+        m.pid == me.pid && m.count > 0 && m.pages == pages && (at == 0 || m.address == at)
+    };
     if let Some(known) = mappings.find(fits) {
         known.count = known.count.checked_add(1).ok_or(errno::ENOMEM)?;
         return Ok((known.address, region.bytes));
@@ -272,22 +279,24 @@ pub fn unmap(me: Current, id: usize) -> Result<(), isize> {
 
 /// As [`unmap`], for the mapping at `address`, or any with 0.
 pub fn unmap_at(me: Current, id: usize, address: usize) -> Result<(), isize> {
-    let frames = {
+    let leaving = {
         let mut table = TABLE.lock();
-        let region = table.get(id)?;
+        let mut slots = table.regions.iter_mut().enumerate();
+        let found = slots.find(|(_, r)| r.id != 0 && r.id as usize == id);
+        let (slot, region) = found.ok_or(errno::ENOENT)?;
+        let mine = |m: &&mut Mapping| {
+            m.pid == me.pid && m.count > 0 && (address == 0 || m.address == address)
+        };
         let mut mappings = region.mappings.iter_mut().flatten();
-        let mine = |m: &&mut Mapping| m.pid == me.pid && (address == 0 || m.address == address);
         let mapping = mappings.find(mine).ok_or(errno::ENOENT)?;
-        let address = mapping.address;
         mapping.count -= 1;
         if mapping.count > 0 {
             return Ok(());
         }
-        unmap_region(me, region, |m| m.address == address)
+        let address = mapping.address;
+        Leaving::begin(me, slot, region, |m| m.address == address)
     };
-    if let Some(frames) = frames {
-        frames.free(frames.len);
-    }
+    leaving.finish(me);
     Ok(())
 }
 
@@ -298,6 +307,7 @@ pub fn pages(me: Current, id: usize, first: usize, to: &mut [u32]) -> Result<usi
     if !region.mappings.iter().flatten().any(|m| m.pid == me.pid) {
         return Err(errno::EPERM);
     }
+    region.dma_pinned = true;
     let frames = region.frames.iter().skip(first);
     let pages = to.iter_mut().zip(frames);
     Ok(pages
@@ -315,44 +325,76 @@ pub fn made_by(pid: u64) -> usize {
 /// Unmaps all regions of an exiting process.
 pub fn release(me: Current) {
     for slot in 0..MAX_REGIONS {
-        let frames = {
+        let leaving = {
             let mut table = TABLE.lock();
             let region = &mut table.regions[slot];
             for peer in region.allowed.iter_mut().filter(|p| **p == me.pid) {
                 *peer = 0;
             }
             if region.id == 0 {
-                None
-            } else {
-                unmap_region(me, region, |_| true)
+                continue;
             }
+            Leaving::begin(me, slot, region, |_| true)
         };
-        if let Some(frames) = frames {
-            frames.free(frames.len);
-        }
+        leaving.finish(me);
     }
 }
 
-/// Removes the mappings of the caller that `which` chooses. Returns the frames to free if nobody
-/// uses the region any more.
-fn unmap_region(
-    me: Current,
-    region: &mut Region,
-    which: impl Fn(&Mapping) -> bool,
-) -> Option<FrameList> {
-    let mine = |m: &mut Mapping| m.pid == me.pid && which(m);
-    for mapping in &mut region.mappings {
-        if let Some(Mapping { address, pages, .. }) = mapping.take_if(mine) {
-            for page in 0..pages {
-                me.space.unmap(address + page * PAGE_SIZE);
+/// Mappings of a region on their way out. Other threads of the process may run on other CPUs, which
+/// still know the pages. If the frames or the addresses had a new use before these forget them, the
+/// threads would read and write the wrong memory. So the mappings count until then, also for other
+/// processes that have the region.
+struct Leaving {
+    /// The region in [`TABLE`]. The mappings keep it there.
+    slot: usize,
+    /// Address and pages, at the places that the mappings have in the region.
+    places: [Option<(usize, usize)>; MAX_MAPPINGS],
+}
+
+impl Leaving {
+    /// Takes the mappings of the caller that `which` chooses out of its space.
+    #[must_use]
+    fn begin(
+        me: Current,
+        slot: usize,
+        region: &mut Region,
+        which: impl Fn(&Mapping) -> bool,
+    ) -> Self {
+        let mut places = [None; MAX_MAPPINGS];
+        for (mapping, place) in region.mappings.iter_mut().zip(&mut places) {
+            if let Some(mapping) = mapping.as_mut().filter(|m| m.pid == me.pid && which(m)) {
+                mapping.count = 0;
+                me.space.leave(mapping.address, mapping.pages);
+                *place = Some((mapping.address, mapping.pages));
             }
         }
+        Self { slot, places }
     }
-    if region.mappings.iter().any(Option::is_some) {
-        return None;
+
+    /// Has all CPUs forget them, and frees the region if nobody uses it any more. No lock may be held.
+    fn finish(self, me: Current) {
+        if self.places.iter().all(Option::is_none) {
+            return;
+        }
+        for (address, pages) in self.places.into_iter().flatten() {
+            me.space.vacate(address, pages);
+        }
+        let frames = {
+            let mut table = TABLE.lock();
+            let region = &mut table.regions[self.slot];
+            for (mapping, place) in region.mappings.iter_mut().zip(self.places) {
+                if place.is_some() {
+                    *mapping = None;
+                }
+            }
+            if region.mappings.iter().any(Option::is_some) {
+                return;
+            }
+            region.id = 0;
+            region.frames
+        };
+        frames.free(frames.len);
     }
-    region.id = 0;
-    Some(region.frames)
 }
 
 /// Maps the first `pages` frames at `at`, or anywhere with 0.

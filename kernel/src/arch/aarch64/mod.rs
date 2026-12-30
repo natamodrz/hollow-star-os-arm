@@ -84,7 +84,30 @@ pub fn wait_for_interrupt() {
 }
 
 /// Sets the pointer to the variables of the calling thread, a user address.
-pub fn set_thread_pointer(base: usize) {
+pub fn set_thread_pointers(bases: [usize; 2]) {
     // SAFETY: the kernel does not use the register, and the program can only reach its own memory.
-    unsafe { asm!("msr tpidr_el0, {}", in(reg) base, options(nostack, preserves_flags)) };
+    unsafe { asm!("msr tpidr_el0, {}", in(reg) bases[0], options(nostack, preserves_flags)) };
+}
+
+/// Makes the calling CPU forget what it knows of the page tables of programs.
+pub fn flush_tlb() {
+    // SAFETY: dropping TLB entries for ASID 0 has no other effect.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi aside1, xzr",
+            "dsb nsh",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// Virtual counter ticks, for short waits.
+#[inline]
+pub fn cycles() -> u64 {
+    let count: u64;
+    // SAFETY: reading the virtual counter has no effect on memory.
+    unsafe { asm!("mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack, preserves_flags)) };
+    count
 }

@@ -37,18 +37,18 @@ use x86_64 as imp;
 pub use aarch64::cache::code_written;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::{
-    ap_boot, cpu_index, enable_irqs, fpu, irqs_were_on, msr, set_thread_pointer, tss,
-    wait_for_interrupt,
+    ap_boot, cpu_index, cycles, enable_irqs, flush_tlb, fpu, irqs_were_on, msr,
+    set_thread_pointers, tss, wait_for_interrupt,
 };
 pub use imp::context::{
     UserState, enter_user, enter_user_arg, enter_user32, prepare_stack, resume_user, switch_context,
 };
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub use imp::gdt::cpu_index;
-pub use imp::mmu::{map_device_page, map_screen};
+pub use imp::mmu::{CLOCK_ADDRESS, map_device_page, map_screen, show_uptime};
 pub use imp::{init_secondary_tables, init_tables, restore_flags, save_flags_disable_irqs};
 
-/// Whether [`fpu::FpuState`] also has what [`set_thread_pointer`] sets.
+/// Whether [`fpu::FpuState`] also has what [`set_thread_pointers`] sets.
 pub const STATE_HAS_THREAD_POINTER: bool = cfg!(target_arch = "aarch64");
 
 #[derive(Debug, Clone, Copy)]
@@ -63,18 +63,30 @@ pub fn init_mmu(regions: &[MemoryRegion], layout: &KernelLayout) -> Option<MmuCo
     imp::mmu::init(regions, layout)
 }
 
-/// Sets the base of `fs` on the calling CPU, which programs for Linux use on `x86_64`. The value is
-/// a user address.
+/// Sets the bases of `fs` and `gs` on the calling CPU, which programs for Linux use on `x86_64`. The
+/// values are user addresses.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub fn set_thread_pointer(base: usize) {
+pub fn set_thread_pointers(bases: [usize; 2]) {
     #[cfg(target_arch = "x86_64")]
     {
-        const FS_BASE: u32 = 0xC000_0100;
-        // SAFETY: the kernel does not use `fs`, and the program can only reach its own memory.
-        let _ = unsafe { msr::write(FS_BASE, base as u64) };
+        const FS_AND_GS_BASE: [u32; 2] = [0xC000_0100, 0xC000_0101];
+        for (register, base) in FS_AND_GS_BASE.into_iter().zip(bases) {
+            // SAFETY: the kernel uses neither, and the program can only reach its own memory.
+            let _ = unsafe { msr::write(register, base as u64) };
+        }
     }
     #[cfg(target_arch = "x86")]
-    let _ = base;
+    let _ = bases;
+}
+
+/// Makes the calling CPU forget what it knows of the page tables of programs.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub fn flush_tlb() {
+    // SAFETY: the same tables are loaded again.
+    unsafe {
+        core::arch::asm!("mov {root}, cr3", "mov cr3, {root}", root = out(reg) _,
+            options(nostack, preserves_flags));
+    }
 }
 
 /// Whether interrupts were on when [`save_flags_disable_irqs`] returned `saved`.
@@ -109,6 +121,18 @@ pub fn flush_page_to_memory(page: usize) {
     }
     #[cfg(target_arch = "aarch64")]
     aarch64::cache::flush(page, hal_core::PAGE_SIZE);
+}
+
+/// The time stamp counter, for short waits. Every supported processor has it.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+pub fn cycles() -> u64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::_rdtsc;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::_rdtsc;
+    // SAFETY: reading the counter has no effect on memory, and the kernel never forbids it.
+    unsafe { _rdtsc() }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

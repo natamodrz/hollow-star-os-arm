@@ -39,8 +39,8 @@ impl Server {
         };
         match input.kind {
             KeyCode::Presented => {
-                if let Some(surface) = self.surface(place) {
-                    surface.shown = true;
+                if let Some(client) = &mut self.clients[place.client] {
+                    client.set_shown(place.surface, true);
                 }
             }
             KeyCode::Focus if input.ch != 0 => self.activate(place),
@@ -65,7 +65,13 @@ impl Server {
                 self.move_to(place, input.x, input.y);
                 self.scroll(i32::from(input.ch as i8));
             }
-            KeyCode::PointerLeave if self.pointer == Some(place) => self.leave_pointer(),
+            KeyCode::PointerLeave => {
+                if let Some(pointer) = self.pointer
+                    && self.window_of(pointer) == place
+                {
+                    self.leave_pointer();
+                }
+            }
             KeyCode::Resize => {
                 if let Some(surface) = self.surface(place) {
                     // The user has chosen another size.
@@ -116,6 +122,16 @@ impl Server {
             if let Some(client) = &mut self.clients[place.client] {
                 for id in client.all(|o| matches!(o, Object::Keyboard)) {
                     client.event(id, 2).uint(serial).uint(place.surface);
+                }
+                let locked = client.all(|o| {
+                    matches!(
+                        o,
+                        Object::LockedPointer(s) | Object::ConfinedPointer(s)
+                            if *s == place.surface
+                    )
+                });
+                for id in locked {
+                    client.event(id, 1);
                 }
             }
             self.configure(place, None);
@@ -230,19 +246,42 @@ impl Server {
         // The window may begin somewhere inside the picture.
         let start = self.surface(place).and_then(|surface| surface.geometry);
         let (x, y) = start.map_or((x, y), |area| (x + area.x, y + area.y));
+        let (under, (x, y)) = self.surface_under(place, (x, y));
         let old = core::mem::replace(&mut self.at, (x, y));
-        if self.pointer != Some(place) {
+        if self.drag.as_ref().is_some_and(|d| !d.dropped) {
+            self.pointer = Some(under);
+            self.drag_motion(under, x, y);
+            return;
+        }
+        if self.pointer != Some(under) {
             self.leave_pointer();
-            self.pointer = Some(place);
+            self.pointer = Some(under);
             self.tell_place(place);
             if let (Some(window), Some(x)) = (self.x_any(place), &mut self.x11) {
                 x.raise(window);
             }
             self.enter_pointers();
         } else if old != (x, y) {
+            let dx = x - old.0;
+            let dy = y - old.1;
+            let now_ms = uptime_ms();
+            let utime = now_ms.saturating_mul(1000);
+            let (utime_hi, utime_lo) = ((utime >> 32) as u32, utime as u32);
             self.send_to_pointers(|client, id, _| {
-                client.event(id, 2).uint(time()).fixed(x).fixed(y);
+                client.event(id, 2).uint(now_ms as u32).fixed(x).fixed(y);
             });
+            if let Some(client) = &mut self.clients[under.client] {
+                for id in client.all(|o| matches!(o, Object::RelativePointer)) {
+                    client
+                        .event(id, 0)
+                        .uint(utime_hi)
+                        .uint(utime_lo)
+                        .fixed(dx)
+                        .fixed(dy)
+                        .fixed(dx)
+                        .fixed(dy);
+                }
+            }
         }
     }
 
@@ -271,6 +310,11 @@ impl Server {
     }
 
     pub fn leave_pointer(&mut self) {
+        if self.drag.as_ref().is_some_and(|d| !d.dropped) {
+            self.drag_leave();
+            self.pointer = None;
+            return;
+        }
         let serial = self.next_serial();
         if let Some(place) = self.pointer {
             self.send_to_pointers(|client, id, _| {
@@ -281,6 +325,11 @@ impl Server {
     }
 
     pub fn press(&mut self, changed: u8, down: bool) {
+        if !down && self.drag.as_ref().is_some_and(|d| !d.dropped) {
+            self.buttons &= !changed;
+            self.drag_drop();
+            return;
+        }
         for (bit, button) in BUTTONS {
             if changed & bit == 0 || (self.buttons & bit != 0) == down {
                 continue;

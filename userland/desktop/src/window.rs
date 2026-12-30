@@ -10,9 +10,10 @@ use libdelta_ui::client::{Pointer, pixels};
 use libdelta_ui::flight::Pose;
 use libdelta_ui::shadow::Shadow;
 use libdelta_ui::{
-    Canvas, PANEL, Rect, TEXT, Text, ease_in_out_quad, ease_out_cubic, font, glass, theme,
+    Canvas, PANEL, Rect, TEXT, Text, ease_in_out_quad, ease_out_cubic, font, glass, linux, theme,
 };
 
+use crate::pictures::Look;
 use crate::queue::{Event, Queue};
 use crate::shell::Shape;
 
@@ -201,8 +202,20 @@ pub struct Window {
     pub pointer_locked: bool,
     /// Also gets [`KeyCode::KeyDown`] and [`KeyCode::KeyUp`] (games, SDL).
     pub raw_keys: bool,
+    /// Plays music, and wants the keys for it.
+    pub media_keys: bool,
     /// Automatically activates Game Mode while this window is visible.
     pub game_mode: bool,
+    /// The name of its program for people who look for an icon, as [`ICON_OF_WINDOW`] says, and the
+    /// icon once it was found.
+    ///
+    /// [`ICON_OF_WINDOW`]: libdelta::delta_abi::ICON_OF_WINDOW
+    pub program: Text<64>,
+    pub look: Option<Look>,
+    /// What the program is called, for all places but its title bar: as its title says, and from the
+    /// list of programs. Both are empty for programs of our system.
+    said: Text<40>,
+    listed: Text<40>,
     /// What the program wants the pointer to look like.
     pub pointer: Shape,
     /// The window that this menu belongs to.
@@ -212,6 +225,8 @@ pub struct Window {
     pub on_top: bool,
     /// No title bar and no border.
     pub borderless: bool,
+    /// Premultiplied ARGB8888 content alpha-blended onto what lies behind it.
+    pub alpha: bool,
     /// What the program has asked for.
     pub flags: u32,
     /// Size that the user wants.
@@ -256,12 +271,18 @@ impl Window {
             hovers: request.key_ch > 0,
             pointer_locked: false,
             raw_keys: request.key_ch > 0,
+            media_keys: false,
             game_mode: false,
+            program: Text::default(),
+            look: None,
+            said: Text::default(),
+            listed: Text::default(),
             pointer: Shape::Program(Pointer::Arrow),
             parent: None,
             resizable: false,
             on_top: false,
             borderless: false,
+            alpha: false,
             flags: 0,
             wanted: (content.w, content.h),
             asked: None,
@@ -283,6 +304,27 @@ impl Window {
     pub fn set_title(&mut self, request: &DesktopPacket) {
         self.title = request.text;
         self.title_len = usize::from(request.text_len).min(request.text.len());
+        self.find_said();
+    }
+
+    /// Which program this window belongs to, as [`Self::program`] says.
+    pub fn set_program(&mut self, program: &str) {
+        if *self.program == *program {
+            return;
+        }
+        self.program = Text::from(program);
+        self.said = Text::default();
+        self.listed = linux::name_in_menu(program)
+            .unwrap_or_else(|| linux::name_of_class(program.lines().next().unwrap_or("")));
+        self.find_said();
+    }
+
+    /// The first name stays: later titles may be too long to have it at their end.
+    fn find_said(&mut self) {
+        if self.said.is_empty() {
+            let name = linux::name_in_title(self.name(), &self.program);
+            self.said = Text::from(name.unwrap_or(""));
+        }
     }
 
     /// Changes the menus as Deck does: removes all, starts one, or adds an item.
@@ -314,6 +356,13 @@ impl Window {
             Ok(title) if !title.is_empty() => crate::shell::translated(title),
             _ => "Program",
         }
+    }
+
+    /// The name of its program, which is shorter than the title of a page or file.
+    pub fn program_name(&self) -> &str {
+        let names = [&*self.said, &*self.listed];
+        let name = names.into_iter().find(|name| !name.is_empty());
+        name.unwrap_or_else(|| self.title())
     }
 
     pub fn open(&self) -> bool {
@@ -387,6 +436,9 @@ impl Window {
 
     /// What nothing below can be seen through.
     pub fn solid(&self) -> Rect {
+        if self.alpha {
+            return Rect::new(0, 0, 0, 0);
+        }
         if !glassy() {
             return self.outer();
         }
@@ -632,6 +684,9 @@ impl Window {
 
     /// Draws the shadow of the window at `area`, with `part` of 255 of its strength.
     pub fn draw_shadow(&self, canvas: &mut Canvas, focused: bool, area: Rect, part: u8) {
+        if self.borderless && self.alpha {
+            return;
+        }
         let shadow = SHADOWS[usize::from(!focused)];
         let strength = (u32::from(shadow.strength) * u32::from(part) / 255) as u8;
         let shadow = Shadow { strength, ..shadow };
@@ -788,8 +843,37 @@ impl Window {
         let clip = canvas.clip();
         let side = self.side();
         let Rect { x, y, w, h } = self.content;
-        canvas.set_clip(clip.intersect(Rect::new(x + side, y, w - side, h)));
-        canvas.image(x, y, pixels(&mut self.frame), w as usize);
+        let main = Rect::new(x + side, y, w - side, h);
+        canvas.set_clip(clip.intersect(main));
+        if self.alpha {
+            let visible =
+                main.intersect(clip)
+                    .intersect(Rect::new(0, 0, canvas.width(), canvas.height()));
+            let width = canvas.width();
+            let source = pixels(&mut self.frame);
+            let screen = canvas.pixels_mut();
+            for row in visible.y..visible.y + visible.h {
+                let from = ((row - y) * w + visible.x - x) as usize;
+                let to = (row * width + visible.x) as usize;
+                let count = visible.w as usize;
+                let (Some(from), Some(to)) = (
+                    source.get(from..from + count),
+                    screen.get_mut(to..to + count),
+                ) else {
+                    continue;
+                };
+                for (dst, &src) in to.iter_mut().zip(from) {
+                    let a = src >> 24;
+                    if a == 255 {
+                        *dst = src & 0x00FF_FFFF;
+                    } else if a > 0 {
+                        *dst = over_premul(src, *dst);
+                    }
+                }
+            }
+        } else {
+            canvas.image(x, y, pixels(&mut self.frame), w as usize);
+        }
         if side > 0 {
             // Glass where the program has left the color of panels, and its picture elsewhere.
             let strip = Rect::new(x, y, side, h);
@@ -871,6 +955,18 @@ impl Window {
         self.closing = true;
         self.send(Event::key(KeyCode::SessionEnd, 0));
     }
+}
+
+/// Premultiplied `top` (`0xAARRGGBB`) over opaque `below` (`0x00RRGGBB`).
+fn over_premul(top: u32, below: u32) -> u32 {
+    let inv = 255 - (top >> 24);
+    let mix = |shift: u32| {
+        let s = (top >> shift) & 0xFF;
+        let d = (below >> shift) & 0xFF;
+        let bg = (d * inv + 128) >> 8;
+        (s + bg).min(255) << shift
+    };
+    mix(16) | mix(8) | mix(0)
 }
 
 /// A little window: an empty rectangle with a thick upper edge.

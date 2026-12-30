@@ -1,17 +1,36 @@
 //! Files, served by `svc.vfs`.
 
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
 use delta_abi::{
-    BATCH_HEAD, BATCH_MAKE_DIR, BATCH_REMOVE, BATCH_WRITE, LOGIN_ALL_OUT, LOGIN_LOCK,
-    MSG_NETFS_CONNECT, MSG_VFS_ACCOUNT, MSG_VFS_BATCH, MSG_VFS_CONSOLE, MSG_VFS_CREATE,
-    MSG_VFS_EJECT, MSG_VFS_FORMAT, MSG_VFS_LABEL, MSG_VFS_LINUX, MSG_VFS_LOGIN, MSG_VFS_MKDIR,
-    MSG_VFS_READ_FILE, MSG_VFS_READDIR, MSG_VFS_REMOVE, MSG_VFS_RENAME, MSG_VFS_STAT,
-    MSG_VFS_STATFS, MSG_VFS_SYNC, MSG_VFS_WRITE_AT, MSG_VFS_WRITE_FILE, NET_FOLDER, SVC_NETFS,
-    SVC_VFS, VFS_LONG_PATH, VFS_MAX_PATH, VFS_PATH_IN_MEMORY, VfsPacket, VfsPartitionStat, errno,
-    pack_msg, unpack_msg,
+    LOGIN_ALL_OUT, LOGIN_CHECK, LOGIN_LOCK, MSG_NETFS_CONNECT, MSG_VFS_ACCOUNT, MSG_VFS_CONSOLE,
+    MSG_VFS_CREATE, MSG_VFS_EJECT, MSG_VFS_FORMAT, MSG_VFS_LABEL, MSG_VFS_LINUX, MSG_VFS_LOGIN,
+    MSG_VFS_MKDIR, MSG_VFS_MODIFY, MSG_VFS_READ_FILE, MSG_VFS_READDIR, MSG_VFS_REMOVE,
+    MSG_VFS_RENAME, MSG_VFS_SHORTEN, MSG_VFS_STAT, MSG_VFS_STATFS, MSG_VFS_SYNC, MSG_VFS_WATCH,
+    MSG_VFS_WRITE_AT, MSG_VFS_WRITE_FILE, NET_FOLDER, SVC_NETFS, SVC_VFS, VFS_LONG_PATH,
+    VFS_MAX_PATH, VFS_PATH_IN_MEMORY, VFS_WATCHED, VfsPacket, VfsPartitionStat, WATCH_HAPPENED,
+    errno, pack_msg, unpack_msg,
 };
 
+pub use crate::batch::Batch;
 pub use crate::new_file::NewFile;
 use crate::{Result, Shm, port_call, service_lookup};
+
+/// See [`take_watched`].
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// What a program with threads does around each request to a file server, which can take long: `before`
+/// may let other threads go on, and `after` gets what it returned. For [`set_waiting`].
+pub struct Waiting {
+    pub before: fn() -> u32,
+    pub after: fn(u32),
+}
+
+static WAITING: AtomicPtr<Waiting> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn set_waiting(what: &'static Waiting) {
+    WAITING.store((&raw const *what).cast_mut(), Ordering::Release);
+}
 
 /// Longest file that can be read or written at once.
 pub const MAX_FILE: usize = 16 * 1024 * 1024;
@@ -19,6 +38,7 @@ const MAX_LIST: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Stat {
+    /// `usize::MAX` if it is larger.
     pub size: usize,
     pub is_dir: bool,
     /// User number of the program that a path in `/proc` is about.
@@ -109,7 +129,8 @@ pub fn connect(kind: u64, name: &str, address: &str, user: &str, password: &str)
         memory[len..len + part.len()].copy_from_slice(part.as_bytes());
         len += part.len();
     }
-    let reply = request_to(SVC_NETFS, MSG_NETFS_CONNECT, name, kind, Some(&memory));
+    let data = Some((&memory, len));
+    let reply = request_to(SVC_NETFS, MSG_NETFS_CONNECT, name, kind, data);
     memory.fill(0);
     reply.map(Place)
 }
@@ -126,7 +147,7 @@ pub fn network_space(path: &str) -> Result<(u64, u64)> {
 pub fn stat(path: &str) -> Result<Stat> {
     let reply = request(MSG_VFS_STAT, path, None)?;
     Ok(Stat {
-        size: reply.size as usize,
+        size: usize::try_from(reply.shm_id).unwrap_or(usize::MAX),
         is_dir: reply.is_dir != 0,
         owner: reply.offset as u32,
     })
@@ -198,82 +219,46 @@ pub fn write_shared(path: &str, offset: u64, data: &Shm) -> Result<()> {
     request_at(MSG_VFS_WRITE_AT, path, offset, Some(data)).map(drop)
 }
 
+/// Writes the first `len` bytes of `data` into a file from any byte `offset` on, which is at most its
+/// size. The file grows if they end behind it. [`shorten`] must come after the last one.
+/// `EOPNOTSUPP` on network drives that cannot do it.
+pub fn modify(path: &str, offset: u64, data: &Shm, len: usize) -> Result<()> {
+    let data = Some((data, len.min(data.len())));
+    request_to(server_of(path), MSG_VFS_MODIFY, path, offset, data).map(drop)
+}
+
+/// Cuts a file off behind `size` bytes. If it is not longer (`u64::MAX`), it only gives back the
+/// room that it does not need after [`modify`].
+pub fn shorten(path: &str, size: u64) -> Result<()> {
+    request_at(MSG_VFS_SHORTEN, path, size, None).map(drop)
+}
+
 /// Size of the parts in which large files are copied.
 pub const PART: usize = 1024 * 1024;
 
-/// Many small changes, sent to the file server together: much faster than one by one. They are done
-/// in their order, at the latest in [`Batch::finish`]. After an error, some may be done.
-pub struct Batch {
-    memory: Shm,
-    len: usize,
-    /// The first path, which tells the partition.
-    first: ([u8; 255], usize),
+/// Asks about the list with the counter `id` (`WATCH_*`, see `MSG_VFS_WATCH`). Returns the offset and the
+/// size of the answer.
+pub fn watch(
+    what: u64,
+    id: u32,
+    value: u32,
+    path: &str,
+    memory: Option<(&Shm, usize)>,
+) -> Result<(u64, u32)> {
+    let offset = u64::from(id & 0xFF) | what << 8 | u64::from(value) << 32;
+    let reply = request_to(SVC_VFS, MSG_VFS_WATCH, path, offset, memory)?;
+    Ok((reply.offset, reply.size))
 }
 
-impl Batch {
-    pub fn new() -> Result<Self> {
-        let memory = Shm::new(PART + 4096)?;
-        Ok(Self {
-            memory,
-            len: 0,
-            first: ([0; 255], 0),
-        })
-    }
+/// Whether a file that this program asked about since the last call is watched by somebody who wants to
+/// know what programs do with it.
+pub fn take_watched() -> bool {
+    WATCHED.swap(false, Ordering::Relaxed)
+}
 
-    /// Creates or replaces a file. `data` is at most [`PART`] long.
-    pub fn write(&mut self, path: &str, data: &[u8]) -> Result<()> {
-        self.add(BATCH_WRITE, path, data)
-    }
-
-    /// Creates a folder unless it exists.
-    pub fn make_dir(&mut self, path: &str) -> Result<()> {
-        self.add(BATCH_MAKE_DIR, path, &[])
-    }
-
-    /// Removes a file or an empty folder, if it is there.
-    pub fn remove(&mut self, path: &str) -> Result<()> {
-        self.add(BATCH_REMOVE, path, &[])
-    }
-
-    fn add(&mut self, kind: u32, path: &str, data: &[u8]) -> Result<()> {
-        let partition = |path: &[u8]| {
-            let end = path.iter().skip(1).position(|b| *b == b'/');
-            end.map_or(path.len(), |end| end + 1)
-        };
-        let bytes = BATCH_HEAD + path.len() + data.len();
-        let first = &self.first.0[..self.first.1];
-        let other = first[..partition(first)] != path.as_bytes()[..partition(path.as_bytes())];
-        if self.len > 0 && (other || self.len + bytes > self.memory.len()) {
-            self.finish()?;
-        }
-        let place = self.memory.get_mut(self.len..self.len + bytes);
-        let place = place.ok_or(errno::EINVAL)?;
-        if self.len == 0 {
-            let to = self.first.0.get_mut(..path.len()).ok_or(errno::EINVAL)?;
-            to.copy_from_slice(path.as_bytes());
-            self.first.1 = path.len();
-        }
-        let numbers = [kind, path.len() as u32, data.len() as u32];
-        let (head, rest) = place.split_at_mut(BATCH_HEAD);
-        for (to, number) in head.chunks_mut(4).zip(numbers) {
-            to.copy_from_slice(&number.to_le_bytes());
-        }
-        rest[..path.len()].copy_from_slice(path.as_bytes());
-        rest[path.len()..].copy_from_slice(data);
-        self.len += bytes;
-        Ok(())
-    }
-
-    /// Does what is left. More can follow.
-    pub fn finish(&mut self) -> Result<()> {
-        let len = core::mem::take(&mut self.len);
-        if len == 0 {
-            return Ok(());
-        }
-        let path = core::str::from_utf8(&self.first.0[..self.first.1]);
-        let path = path.map_err(|_| errno::EINVAL)?;
-        request_at(MSG_VFS_BATCH, path, len as u64, Some(&self.memory)).map(drop)
-    }
+/// Tells those that watch `path` what this program did with it (`WATCH_OPENED` and others).
+pub fn happened(path: &str, kinds: u32) {
+    let _ = watch(WATCH_HAPPENED, 0, kinds, path, None);
 }
 
 /// Waits until all changes made so far survive a power failure. Otherwise the file server collects
@@ -306,6 +291,15 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
 
 /// Logs in to an account: `/user` becomes its folder. `EACCES` for a wrong password.
 pub fn log_in(name: &str, password: &str) -> Result<()> {
+    with_password(name, password, 0)
+}
+
+/// Whether `password` belongs to the account, only for programs of the system. `EACCES` if not.
+pub fn check_password(name: &str, password: &str) -> Result<()> {
+    with_password(name, password, LOGIN_CHECK)
+}
+
+fn with_password(name: &str, password: &str, what: u64) -> Result<()> {
     if name.is_empty() {
         return Err(errno::EINVAL);
     }
@@ -318,7 +312,7 @@ pub fn log_in(name: &str, password: &str) -> Result<()> {
             Some(memory)
         }
     };
-    request(MSG_VFS_LOGIN, name, memory.as_ref()).map(drop)
+    request_at(MSG_VFS_LOGIN, name, what, memory.as_ref()).map(drop)
 }
 
 /// Lets this program use `kernel_console` with the name and password of the head administrator
@@ -514,9 +508,24 @@ fn request(tag: u64, path: &str, memory: Option<&Shm>) -> Result<VfsPacket> {
 }
 
 fn request_at(tag: u64, path: &str, offset: u64, memory: Option<&Shm>) -> Result<VfsPacket> {
-    // Network drives have a server of their own, so that a slow network stops no other files.
-    let server = if is_network(path) { SVC_NETFS } else { SVC_VFS };
-    request_to(server, tag, path, offset, memory)
+    let memory = memory.map(|memory| (memory, memory.len()));
+    request_to(server_of(path), tag, path, offset, memory)
+}
+
+/// Sends the first `len` bytes of `memory`.
+pub(crate) fn request_part(
+    tag: u64,
+    path: &str,
+    offset: u64,
+    memory: &Shm,
+    len: usize,
+) -> Result<()> {
+    request_to(server_of(path), tag, path, offset, Some((memory, len))).map(drop)
+}
+
+/// Network drives have a server of their own, so that a slow network stops no other files.
+fn server_of(path: &str) -> &'static str {
+    if is_network(path) { SVC_NETFS } else { SVC_VFS }
 }
 
 fn request_to(
@@ -524,7 +533,7 @@ fn request_to(
     tag: u64,
     path: &str,
     offset: u64,
-    memory: Option<&Shm>,
+    memory: Option<(&Shm, usize)>,
 ) -> Result<VfsPacket> {
     let long = path.len() > VFS_MAX_PATH;
     if long && (server != SVC_VFS || path.len() > VFS_LONG_PATH) {
@@ -540,17 +549,26 @@ fn request_to(
         packet.path[..8].copy_from_slice(&(memory.id() as u64).to_le_bytes());
     }
     packet.offset = offset;
-    if let Some(memory) = memory {
+    if let Some((memory, len)) = memory {
         memory.allow(vfs)?;
         packet.shm_id = memory.id() as u64;
         // The number of entries for `MSG_VFS_STATFS`, otherwise bytes.
-        packet.size = memory.len() as u32;
+        packet.size = len as u32;
         if tag == MSG_VFS_STATFS {
             packet.size /= size_of::<VfsPartitionStat>() as u32;
         }
     }
-    let reply = port_call(vfs, &pack_msg(tag, &packet))?;
-    let reply: VfsPacket = unpack_msg(&reply).ok_or(errno::EIO)?;
+    // SAFETY: null or from `set_waiting`, which takes only what stays for ever.
+    let waiting = unsafe { WAITING.load(Ordering::Acquire).as_ref() };
+    let token = waiting.map(|waiting| (waiting.before)());
+    let reply = port_call(vfs, &pack_msg(tag, &packet));
+    if let (Some(waiting), Some(token)) = (waiting, token) {
+        (waiting.after)(token);
+    }
+    let reply: VfsPacket = unpack_msg(&reply?).ok_or(errno::EIO)?;
+    if reply.flags & VFS_WATCHED != 0 {
+        WATCHED.store(true, Ordering::Relaxed);
+    }
     match reply.status {
         0 => Ok(reply),
         error => Err(error as isize),

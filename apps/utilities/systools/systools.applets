@@ -5,3 +5,7 @@ df
 uptime
 pidof
 killall
+run
+swap
+swapon
+swapoff

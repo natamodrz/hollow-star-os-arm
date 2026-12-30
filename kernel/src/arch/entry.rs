@@ -17,6 +17,12 @@ const WRITE_COMBINING: Entry = 1 << 3;
 const UNCACHED: Entry = 1 << 3 | 1 << 4;
 /// Ignored by the CPU: the frame is shared, so it must outlive this address space.
 pub const SHARED: Entry = 1 << 9;
+/// Ignored by the CPU: a page of [`Access::Turning`]. In entries with `PRESENT` only.
+pub const TURNS: Entry = 1 << 10;
+/// Ignored by the CPU: the program may write to the page, but its frame can belong to other spaces
+/// as well since a `fork`, so `Space::make_writable` comes first. In entries with `PRESENT` only.
+/// Frames of entries with [`WRITABLE`] belong to one space (or are [`SHARED`]).
+pub const LATER: Entry = 1 << 11;
 
 /// Set by the CPU when a page is used.
 pub const ACCESSED: Entry = 1 << 5;
@@ -28,8 +34,18 @@ pub fn of(access: Access) -> Entry {
         Access::ReadOnly => no_execute(),
         Access::ReadWrite => WRITABLE | no_execute(),
         Access::Execute => 0,
+        Access::Turning => WRITABLE | TURNS | no_execute(),
         Access::Device => WRITABLE | UNCACHED | no_execute(),
         Access::Screen => WRITABLE | WRITE_COMBINING | no_execute(),
+    }
+}
+
+/// Sets or clears hardware write permission in a present entry.
+pub fn set_writable(entry: Entry, writable: bool) -> Entry {
+    if writable {
+        entry | WRITABLE
+    } else {
+        entry & !WRITABLE
     }
 }
 

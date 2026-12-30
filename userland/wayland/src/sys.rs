@@ -6,6 +6,8 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use core::ptr::null_mut;
 
+use libdelta::delta_abi::FOREIGN_PREFIX;
+
 // The library with the functions below.
 extern crate libdelta_posix;
 
@@ -112,6 +114,7 @@ unsafe extern "C" {
         environment: *const *const c_char,
     ) -> c_int;
     fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn signal(number: c_int, handler: usize) -> usize;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     static environ: *const *const c_char;
     fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
@@ -245,7 +248,11 @@ pub fn peer(fd: &Owned) -> Option<u32> {
 /// Whether `lin-compat` (`/system/bin/linux`) runs in this process, so a program made for Linux.
 pub fn is_linux(process: u32) -> bool {
     let status = libdelta::process_status(process as usize, &mut []);
-    status.is_ok_and(|(status, _)| status.name.get(..status.name_len.into()) == Some(b"linux"))
+    status.is_ok_and(|(status, _)| {
+        // An older `linux` does not tell what it runs.
+        let name = status.name.get(..status.name_len.into()).unwrap_or(&[]);
+        name == b"linux" || name.starts_with(FOREIGN_PREFIX.as_bytes())
+    })
 }
 
 /// Waits until one of `fds` is ready.
@@ -387,6 +394,14 @@ pub fn end(pid: c_int) {
         kill(pid, SIGKILL);
         waitpid(pid, null_mut(), 0);
     }
+}
+
+/// A program that closes its pipe or ends does not end this one, and those that this one starts do
+/// not learn about it (`SIGPIPE`).
+pub fn survive_clients() {
+    extern "C" fn nothing(_: c_int) {}
+    // SAFETY: the handler does nothing.
+    unsafe { signal(13, nothing as *const () as usize) };
 }
 
 pub fn read_some(fd: &Owned, out: &mut [u8]) -> usize {

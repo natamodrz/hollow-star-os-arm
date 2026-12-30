@@ -3,7 +3,9 @@
 use core::ffi::{c_char, c_int, c_long};
 use core::ptr::null_mut;
 
-use libdelta::delta_abi::errno as code;
+use libdelta::delta_abi::{
+    WATCH_ACCESS, WATCH_CLOSE_READ, WATCH_IS_DIR, WATCH_OPENED, errno as code,
+};
 use libdelta::{Shm, fs};
 
 use crate::files::{self, Fd};
@@ -86,6 +88,10 @@ pub unsafe extern "C" fn stat(name: *const c_char, out: *mut Stat) -> c_int {
     let Some(path) = path::from_c(name) else {
         return fail(code::ENOENT);
     };
+    if let Some(fd) = files::named_descriptor(path.as_str()) {
+        // SAFETY: the same promise.
+        return unsafe { fstat(fd, out) };
+    }
     if files::device(path.as_str()).is_some() {
         return fill(out, S_IFCHR, 0, number(path.as_str()), 0);
     }
@@ -111,7 +117,11 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     // Things without a name have the number of their descriptor.
     let other = i64::from(fd) + 2;
     match files::get(fd) {
-        Some(Fd::Terminal | Fd::Random | Fd::Null | Fd::Zero) => fill(out, S_IFCHR, 0, other, 0),
+        Some(Fd::Terminal) => fill(out, S_IFCHR, 0, other, 0),
+        // As `stat` gives them: `install` and `cp` look whether a file was replaced meanwhile.
+        Some(Fd::Null) => fill(out, S_IFCHR, 0, number("/dev/null"), 0),
+        Some(Fd::Zero) => fill(out, S_IFCHR, 0, number("/dev/zero"), 0),
+        Some(Fd::Random) => fill(out, S_IFCHR, 0, number("/dev/urandom"), 0),
         Some(Fd::Pipe { .. }) => fill(out, S_IFIFO, 0, other, 0),
         Some(Fd::Socket { .. } | Fd::Pair { .. } | Fd::Local { .. } | Fd::Listener { .. }) => {
             fill(out, S_IFSOCK, 0, other, 0)
@@ -131,6 +141,13 @@ pub extern "C" fn access(name: *const c_char, _mode: c_int) -> c_int {
     let path = path::from_c(name);
     if path.is_some_and(|p| files::device(p.as_str()).is_some()) {
         return 0;
+    }
+    if let Some(fd) = path.and_then(|p| files::named_descriptor(p.as_str())) {
+        return if files::get(fd).is_some() {
+            0
+        } else {
+            fail(code::ENOENT)
+        };
     }
     match path.map(|p| fs::stat(p.as_str())) {
         Some(Ok(_)) => 0,
@@ -217,8 +234,14 @@ pub extern "C" fn opendir(name: *const c_char) -> *mut core::ffi::c_void {
         fail(-24);
         return null_mut();
     };
+    fs::take_watched();
     match fs::list(path.as_str()) {
         Ok(list) => {
+            // All of it was read, and the server has nothing open.
+            if fs::take_watched() {
+                let all = WATCH_OPENED | WATCH_ACCESS | WATCH_CLOSE_READ | WATCH_IS_DIR;
+                fs::happened(path.as_str(), all);
+            }
             dirs()[slot] = Some(Dir {
                 list,
                 place: 0,

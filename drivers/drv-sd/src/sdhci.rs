@@ -56,6 +56,8 @@ pub struct Sdhci {
     version: u8,
     /// The slot of an ARM board, which does not tell whether there is a card.
     board: bool,
+    /// `CAPABILITIES[31:30] == 0b01`: soldered embedded slot (eMMC).
+    embedded: bool,
 }
 
 impl Sdhci {
@@ -67,12 +69,14 @@ impl Sdhci {
             0 | 1 => abilities >> 8 & 0x3F,
             _ => abilities >> 8 & 0xFF,
         };
+        let embedded = (abilities >> 30) & 3 == 1;
         let host = Self {
             registers,
             // The highest value that there is makes the clock too slow at worst.
             base_khz: board_khz.unwrap_or(if mhz == 0 { 200 } else { mhz } * 1000),
             version,
             board: board_khz.is_some(),
+            embedded,
         };
         host.reset(ALL)?;
         host.prepare();
@@ -151,11 +155,11 @@ impl Sdhci {
 
 impl Host for Sdhci {
     fn present(&mut self) -> bool {
-        self.board || self.registers.read(STATE) & INSERTED != 0
+        self.board || self.embedded || self.registers.read(STATE) & INSERTED != 0
     }
 
     fn protected(&mut self) -> bool {
-        !self.board && self.registers.read(STATE) & WRITABLE == 0
+        !self.board && !self.embedded && self.registers.read(STATE) & WRITABLE == 0
     }
 
     fn power(&mut self, on: bool) -> Result<()> {

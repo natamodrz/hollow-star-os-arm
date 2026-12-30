@@ -4,13 +4,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use hal_core::{InterruptController, LocalIrq, Timer};
 
-use crate::{arch, board, ipc, power, sched};
+use crate::{arch, board, ipc, power, sched, smp};
+
+/// First IRQ line number reserved for PCI MSI (IDT vectors `48..56`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub const MSI_FIRST_IRQ: u8 = 16;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub const MSI_COUNT: u8 = 8;
 
 /// Vector of IRQ 0, the board timer. The other IRQs follow.
 pub const FIRST_LINE: u8 = 32;
 /// Timer of secondary CPUs. The boot CPU is driven by the board timer (IRQ 0).
 pub const VECTOR_LOCAL_TIMER: u8 = 240;
-/// Sent by another CPU that made a thread ready.
+/// Sent by another CPU that made a thread ready or changed page tables.
 pub const VECTOR_RESCHEDULE: u8 = 241;
 
 pub const TIMER_HZ: u32 = 100;
@@ -28,6 +34,13 @@ pub fn handle_vector(vector: u8) {
         }
         VECTOR_RESCHEDULE => {
             acknowledge_local();
+            smp::answer_flush();
+            sched::preempt();
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        48..=55 => {
+            acknowledge_local();
+            ipc::irq_fired(vector - 32);
             sched::preempt();
         }
         _ => handle_irq(vector.wrapping_sub(FIRST_LINE)),
@@ -44,6 +57,7 @@ fn handle_irq(irq: u8) {
         sched::preempt();
     } else {
         let now = KERNEL_TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        arch::show_uptime(now * (1000 / u64::from(TIMER_HZ)));
         board::timer_handle().on_irq();
         board::irq_handle().end_of_interrupt(irq);
         power::watch_button(now);

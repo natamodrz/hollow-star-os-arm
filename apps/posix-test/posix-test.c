@@ -23,7 +23,11 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/inotify.h>
+#include <sys/msg.h>
 #include <sys/select.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
@@ -615,6 +619,80 @@ static int holds(const char *name, const char *wanted) {
     return 0;
 }
 
+enum { MANY = 3000 };
+
+/* The other half of `arguments`. */
+static int arguments_came(int argc, char **argv) {
+    const char *variable = getenv("POSIX_TEST");
+    if (argc == 6) return argv[2][0] || strcmp(argv[3], "a b") || argv[4][0] || argv[5][0] || argv[6];
+    if (argc != MANY + 2 || argv[argc] || !variable || strcmp(variable, "yes") || argv[3][0]) return 2;
+    for (int i = 4; i < argc; i++)
+        if (atoi(argv[i]) != i || strlen(argv[i]) != 12) return 3;
+    return 0;
+}
+
+/* Empty arguments, and more of them than fit into a page. */
+static void arguments(void) {
+    static char text[MANY + 2][16], *all[MANY + 3] = {"PosixTest", "arguments"};
+    char *few[] = {"PosixTest", "arguments", "", "a b", "", "", NULL};
+    pid_t pid = fork();
+    if (pid == 0) _exit(execv(SELF, few));
+    check(ended_well(pid), "empty arguments");
+    for (int i = 2; i < MANY + 2; i++) snprintf(all[i] = text[i], sizeof *text, "%012d", i);
+    all[3] = "";
+    setenv("POSIX_TEST", "yes", 1);
+    if ((pid = fork()) == 0) _exit(execv(SELF, all));
+    check(ended_well(pid), "36 KB of arguments with execv");
+    int error = posix_spawn(&pid, SELF, NULL, NULL, all, environ);
+    check(!error && ended_well(pid), "36 KB of arguments with posix_spawn");
+    static char *too_many[300], much[10000];
+    memset(much, 'x', sizeof much - 1);
+    for (int i = 0; i < 299; i++) too_many[i] = much;
+    check(execv(SELF, too_many) == -1 && errno == E2BIG, "too many arguments");
+    unsetenv("POSIX_TEST");
+    /* Package managers start empty and short scripts without a first line for the shell. */
+    const char *script = "/user/posix-script";
+    char *words[] = {(char *)script, "7", NULL};
+    FILE *file = fopen(script, "w");
+    if (file) fputs("exit $1\n", file), fclose(file);
+    check(file && execv(script, words) == -1 && errno == ENOEXEC, "a text is no program for execv");
+    int status = 0;
+    if ((pid = fork()) == 0) _exit(execvp(script, words));
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7,
+          "execvp gives a text to the shell");
+    unlink(script);
+}
+
+/* The time goes on evenly, also from one program to the next. */
+static void clocks(void) {
+    struct timespec last = {0}, now;
+    int back = 0, parts = 0;
+    for (int i = 0; i < 40; i++) {
+        clock_gettime(CLOCK_REALTIME, &now);
+        back += now.tv_sec < last.tv_sec || (now.tv_sec == last.tv_sec && now.tv_nsec < last.tv_nsec);
+        parts += now.tv_nsec / 100000000 != last.tv_nsec / 100000000;
+        last = now;
+        usleep(30000);
+    }
+    check(!back && parts > 5, "the clock never goes back");
+    int ends[2];
+    long times[2] = {0};
+    if (pipe(ends)) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *self[] = {"PosixTest", "time", NULL};
+        dup2(ends[1], 1);
+        _exit(execv(SELF, self));
+    }
+    clock_gettime(CLOCK_REALTIME, &now);
+    times[0] = now.tv_sec * 1000L + now.tv_nsec / 1000000;
+    check(read(ends[0], &times[1], sizeof *times) == sizeof *times && ended_well(pid) &&
+              times[1] - times[0] >= -20 && times[1] - times[0] < 900,
+          "another program has the same time");
+    close(ends[0]);
+    close(ends[1]);
+}
+
 #define NEW (O_WRONLY | O_CREAT | O_TRUNC)
 
 /* Files that a shell opens for the programs it starts. */
@@ -931,6 +1009,9 @@ static void for_commands(void) {
     check(!fstat(same, &info) && !stat("/system/bin/bash", &other) && info.st_ino == other.st_ino &&
               !stat("/system/bin/busybox", &other) && info.st_ino != other.st_ino, "numbers of files");
     close(same);
+    same = open("/dev/null", O_RDONLY);
+    check(!fstat(same, &info) && !stat("/dev/null", &other) && info.st_ino == other.st_ino, "number of a device");
+    close(same);
     pid_t me = getpid(), child = fork();
     if (child == 0) _exit(getppid() == me ? 7 : 8);
     check(waitpid(child, &status, 0) == child && WEXITSTATUS(status) == 7, "getppid");
@@ -1090,18 +1171,443 @@ static void for_x11(void) {
     check(!strcmp(strerror(EMSGSIZE), "Message too long"), "text of a socket error");
 }
 
+/* Whether `count` bytes from `place` on are what large_files wrote there. */
+static int is_pattern(int fd, off_t place, size_t count) {
+    static unsigned char data[70000];
+    if (pread(fd, data, count, place) != (ssize_t)count) return 0;
+    for (size_t i = 0; i < count; i++) {
+        if (data[i] != (unsigned char)((place + i) * 7 + (place + i) / 1000)) return 0;
+    }
+    return 1;
+}
+
+static int write_pattern(int fd, off_t place, size_t count) {
+    static unsigned char data[70000];
+    for (size_t i = 0; i < count; i++) data[i] = (place + i) * 7 + (place + i) / 1000;
+    return write(fd, data, count) == (ssize_t)count;
+}
+
+/* Files of more than 1 MiB stay on the disk while they are written. */
+static void large_files(void) {
+    static const char name[] = "/user/large.tmp", other[] = "/user/large2.tmp";
+    const off_t size = 50 * 70000;
+    struct stat info;
+    char data[1000];
+    int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644), good = fd >= 0;
+    for (off_t at = 0; at < size; at += 70000) good &= write_pattern(fd, at, 70000);
+    check(good && !fstat(fd, &info) && info.st_size == size, "a large file is written");
+    good = 1;
+    for (off_t at = 0; at < size; at += 65000) good &= is_pattern(fd, at, at + 65000 > size ? size - at : 65000);
+    check(good && is_pattern(fd, size - 10, 10) && pread(fd, data, 10, size) == 0, "a large file is read while open");
+    good = lseek(fd, 0, SEEK_SET) == 0;
+    for (int i = 0; i < 3500; i++) good &= read(fd, data, sizeof data) == sizeof data;
+    check(good && read(fd, data, sizeof data) == 0, "reads end only at the end");
+    check(pwrite(fd, "changed", 7, 1048573) == 7 && pread(fd, data, 9, 1048572) == 9 && !memcmp(data + 1, "changed", 7) &&
+              is_pattern(fd, 1000000, 48573) && is_pattern(fd, 1048580, 60000) && lseek(fd, 0, SEEK_CUR) == size,
+          "pwrite inside a large file");
+    check(!rename(name, other) && write_pattern(fd, size, 70000) && access(name, 0) && !fsync(fd) &&
+              !stat(other, &info) && info.st_size == size + 70000, "a large file is renamed while open");
+    check(!unlink(other) && access(other, 0) && write_pattern(fd, size + 70000, 70000) &&
+              is_pattern(fd, size + 60000, 70000) && !ftruncate(fd, 2000001) && !fstat(fd, &info) &&
+              info.st_size == 2000001 && is_pattern(fd, 1990001, 10000), "a large file is used after unlink");
+    check(lseek(fd, 3000000, SEEK_SET) == 3000000 && write(fd, "end", 3) == 3 && pread(fd, data, 1000, 2000001) == 1000 &&
+              !data[0] && !data[999] && pread(fd, data, 9, 2999999) == 4 && !data[0] && !memcmp(data + 1, "end", 3),
+          "a hole in a large file");
+    check(!close(fd) && access(other, 0) && access(name, 0), "nothing is left of it");
+
+    fd = open(name, O_WRONLY | O_CREAT | O_APPEND, 0644), good = 1;
+    for (off_t at = 0; at < 1400000; at += 70000) good &= write_pattern(fd, at, 70000);
+    pid_t child = fork();
+    if (child == 0) _exit(!write_pattern(fd, 1400000, 30000));
+    int status = 1;
+    good &= waitpid(child, &status, 0) == child && status == 0 && write_pattern(fd, 1430000, 500) && !close(fd);
+    fd = open(name, O_RDWR | O_APPEND);
+    good &= write_pattern(fd, 1430500, 500) && !fstat(fd, &info) && info.st_size == 1431000;
+    for (off_t at = 0; at < 1431000; at += 53000) good &= is_pattern(fd, at, 53000);
+    check(good && !close(fd), "two programs append to a large file");
+    unlink(name);
+}
+
+/* How many bytes the pipe `fd` has now, without waiting for more. */
+static int waits_in(int fd) {
+    struct pollfd entry = {fd, POLLIN, 0};
+    return poll(&entry, 1, 0) == 1 && entry.revents & POLLIN;
+}
+
+/* Two programs write lines of `size` bytes to one pipe, and none may be torn. */
+static int whole_lines(size_t size) {
+    int ends[2], good = 1, count = 0;
+    if (pipe(ends)) return 0;
+    char line[4096];
+    for (int who = 0; who < 2; who++) {
+        if (fork()) continue;
+        memset(line, 'a' + who, size);
+        for (int i = 0; i < 60; i++) write(ends[1], line, size);
+        _exit(0);
+    }
+    close(ends[1]);
+    FILE *file = fdopen(ends[0], "r");
+    while (file && fread(line, 1, size, file) == size) {
+        for (size_t i = 1; i < size; i++) good &= line[i] == line[0];
+        count++;
+    }
+    if (file) fclose(file);
+    while (wait(NULL) > 0) {}
+    return good && count == 120;
+}
+
+static void *many_lines(void *arg) {
+    FILE *file = arg;
+    for (int i = 0; i < 400; i++) fprintf(file, "%s-%d-%s\n", "begin", i % 10, "end");
+    return NULL;
+}
+
+/* Pipes that move much at once, and the buffers of FILE. */
+static void streams(void) {
+    static unsigned char much[300000], back[4096];
+    int ends[2], status = 0;
+    for (size_t i = 0; i < sizeof much; i++) much[i] = (unsigned char)(i * 7 + (i >> 8) * 3);
+
+    check(!pipe2(ends, O_CLOEXEC), "a pipe");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(ends[0]);
+        _exit(write(ends[1], much, sizeof much) == (ssize_t)sizeof much ? 0 : 1);
+    }
+    close(ends[1]);
+    size_t place = 0, most = 0;
+    int same = 1;
+    static unsigned char large[65536];
+    for (ssize_t got; (got = read(ends[0], large, sizeof large)) > 0; place += (size_t)got) {
+        if ((size_t)got > most) most = (size_t)got;
+        same &= place + (size_t)got <= sizeof much && !memcmp(large, much + place, (size_t)got);
+    }
+    waitpid(pid, &status, 0);
+    check(same && place == sizeof much && WEXITSTATUS(status) == 0, "much through a pipe");
+    check(most > 4096, "many bytes at once");
+    close(ends[0]);
+
+    pipe2(ends, O_CLOEXEC | O_NONBLOCK);
+    ssize_t first = write(ends[1], much, sizeof much), second = write(ends[1], much, 1);
+    check(first == 65536 && second == -1 && errno == EAGAIN, "a full pipe");
+    struct pollfd entry = {ends[1], POLLOUT, 0};
+    int before = poll(&entry, 1, 0);
+    read(ends[0], back, 4000);
+    int between = poll(&entry, 1, 0);
+    ssize_t part = write(ends[1], much, 4096);
+    int torn = part != -1 || errno != EAGAIN;
+    read(ends[0], back, 96);
+    int after = poll(&entry, 1, 0);
+    check(before == 0 && between == 0 && !torn && after == 1 && write(ends[1], much, 4096) == 4096,
+          "4096 bytes go in together");
+    close(ends[0]);
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) _exit(write(ends[1], much, 1) == 1);
+    waitpid(pid, &status, 0);
+    signal(SIGPIPE, SIG_IGN);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE && write(ends[1], much, 5000) == -1 && errno == EPIPE,
+          "a pipe that nobody reads");
+    signal(SIGPIPE, SIG_DFL);
+    close(ends[1]);
+    char name[32];
+    struct stat about;
+    pipe(ends);
+    snprintf(name, sizeof name, "/dev/fd/%d", ends[0]);
+    int again = open(name, O_RDONLY);
+    write(ends[1], "named", 5);
+    check(!stat(name, &about) && S_ISFIFO(about.st_mode) && !access(name, F_OK) && read(again, back, 10) == 5 &&
+              open("/dev/fd/99", O_RDONLY) == -1, "/dev/fd");
+    close(again), close(ends[0]), close(ends[1]);
+    check(whole_lines(100) && whole_lines(4096), "two writers do not mix");
+
+    /* A signal ends a write after a part, and the pipe goes on working. */
+    pipe2(ends, O_CLOEXEC);
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_signal;
+    sigaction(SIGALRM, &action, &old);
+    struct itimerval soon = {{0, 0}, {0, 100000}};
+    setitimer(ITIMER_REAL, &soon, NULL);
+    ssize_t some = write(ends[1], much, sizeof much);
+    same = 1, place = 0;
+    while (waits_in(ends[0])) {
+        ssize_t got = read(ends[0], large, 5000);
+        if (got <= 0) break;
+        same &= !memcmp(large, much + place, (size_t)got);
+        place += (size_t)got;
+    }
+    check(some == 65536 && place == 65536 && same, "a write that a signal ends");
+    setitimer(ITIMER_REAL, &soon, NULL);
+    ssize_t none = read(ends[0], large, 5000);
+    int error = errno;
+    write(ends[1], much, 5000);
+    check(none == -1 && error == EINTR && read(ends[0], large, 5000) == 5000 && !memcmp(large, much, 5000),
+          "a read that a signal ends");
+    sigaction(SIGALRM, &old, NULL);
+
+    /* Text waits in the buffer until it is needed. */
+    FILE *out = fdopen(ends[1], "w"), *in = fdopen(ends[0], "r");
+    fprintf(out, "%s %d\n", "line", 1);
+    int early = waits_in(ends[0]);
+    fflush(out);
+    int late = waits_in(ends[0]);
+    char text[64] = "";
+    check(!early && late && fgets(text, sizeof text, in) && !strcmp(text, "line 1\n"), "fflush of a pipe");
+    setvbuf(out, NULL, _IOLBF, 0);
+    fputs("a", out);
+    early = waits_in(ends[0]);
+    fputs("b\nc", out);
+    late = waits_in(ends[0]);
+    setvbuf(out, NULL, _IONBF, 0);
+    check(!early && late && fgetc(in) == 'a' && fgetc(in) == 'b' && fgetc(in) == '\n' && fgetc(in) == 'c',
+          "setvbuf");
+    fclose(out);
+    check(fgetc(in) == EOF && feof(in) && !ferror(in) && ungetc('x', in) == 'x' && !feof(in) && fgetc(in) == 'x' &&
+              fgetc(in) == EOF, "the end of a pipe");
+    fclose(in);
+
+    /* exit writes what waits, _exit does not. */
+    for (int how = 0; how < 2; how++) {
+        pipe2(ends, O_CLOEXEC);
+        fflush(stdout);
+        pid = fork();
+        if (pid == 0) {
+            FILE *file = fdopen(ends[1], "w");
+            fputs("last words", file);
+            if (how) _exit(0);
+            exit(0);
+        }
+        close(ends[1]);
+        waitpid(pid, &status, 0);
+        ssize_t got = read(ends[0], text, sizeof text);
+        check(how ? got == 0 : got == 10 && !memcmp(text, "last words", 10), how ? "_exit forgets" : "exit writes");
+        close(ends[0]);
+    }
+
+    /* Files: places, both directions, and what another program has read. */
+    FILE *file = fopen("/user/stream.tmp", "w+");
+    for (int i = 0; i < 2000; i++) fprintf(file, "line %d\n", i);
+    long end = ftell(file);
+    check(end == 18890 && !fseek(file, 0, SEEK_SET) && fgets(text, sizeof text, file) &&
+              !strcmp(text, "line 0\n") && ftell(file) == 7, "ftell");
+    fgetc(file);
+    ungetc('L', file);
+    check(ftell(file) == 7 && fgetc(file) == 'L' && !fseek(file, 5, SEEK_CUR) && ftell(file) == 13 &&
+              fgetc(file) == '\n' && fgetc(file) == 'l', "fseek from here");
+    fseek(file, 7, SEEK_SET);
+    fgetc(file);
+    fseek(file, 0, SEEK_CUR);
+    fputs("IN", file);
+    fseek(file, 0, SEEK_CUR);
+    check(fgetc(file) == 'e' && !fseek(file, 7, SEEK_SET) && fgets(text, sizeof text, file) &&
+              !strcmp(text, "lINe 1\n"), "reading and writing one file");
+    char *line = NULL;
+    size_t room = 0;
+    int lines = 2;
+    rewind(file);
+    fgets(text, sizeof text, file), fgets(text, sizeof text, file);
+    for (int wanted; getline(&line, &room, file) > 0; lines++) lines -= sscanf(line, "line %d", &wanted) != 1 || wanted != lines;
+    check(lines == 2000 && feof(file), "getline");
+    free(line);
+    fclose(file);
+    int shared = open("/user/stream.tmp", O_RDONLY);
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        file = fdopen(shared, "r");
+        fgets(text, sizeof text, file);
+        exit(0);
+    }
+    waitpid(pid, &status, 0);
+    check(read(shared, text, 6) == 6 && !memcmp(text, "lINe 1", 6), "the next program goes on after the line");
+    close(shared);
+
+    /* One FILE of several threads. */
+    pthread_t threads[3];
+    file = fopen("/user/stream.tmp", "w");
+    for (int i = 0; i < 3; i++) pthread_create(&threads[i], NULL, many_lines, file);
+    for (int i = 0; i < 3; i++) pthread_join(threads[i], NULL);
+    fclose(file);
+    file = fopen("/user/stream.tmp", "r");
+    int number;
+    for (lines = 0; fgets(text, sizeof text, file); lines++) {
+        char rest[8] = "";
+        if (strlen(text) != 12 || sscanf(text, "begin-%d-%3s", &number, rest) != 2 || strcmp(rest, "end")) lines = -10000;
+    }
+    fclose(file);
+    unlink("/user/stream.tmp");
+    check(lines == 1200, "threads write whole lines");
+    check(freopen("/dev/full.none", "r", stdin) == NULL && fopen("/user/none.tmp", "r") == NULL, "files that are not there");
+}
+
+/* Semaphores and messages of System V. */
+static void sysv_messages(void) {
+    int id = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600), queue = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+    check(id >= 0 && queue >= 0, "semget and msgget");
+    struct sembuf take = {1, -1, 0}, give = {1, 1, 0}, zero[2] = {{0, 0, 0}, {0, 1, SEM_UNDO}};
+    struct {
+        long type;
+        char text[300];
+    } message = {7, "from the child"}, got = {0};
+    pid_t pid = fork();
+    if (!pid) {
+        if (semop(id, zero, 2) || msgsnd(queue, &message, sizeof message.text, 0)) _exit(1);
+        _exit(semop(id, &give, 1));
+    }
+    struct timespec limit = {5, 0};
+    check(!semtimedop(id, &take, 1, &limit), "semtimedop");
+    check(msgrcv(queue, &got, sizeof got.text, 7, 0) == 300 && !strcmp(got.text, message.text),
+          "msgrcv");
+    int status = -1;
+    waitpid(pid, &status, 0);
+    check(!status && semctl(id, 0, GETVAL) == 0 && semctl(id, 1, GETPID) == getpid(), "SEM_UNDO");
+    check(!semctl(id, 1, SETVAL, 40000) == 0 && errno == ERANGE, "SETVAL of too much");
+    limit = (struct timespec){0, 20000000};
+    check(semtimedop(id, &take, 1, &limit) == -1 && errno == EAGAIN, "semtimedop in vain");
+    struct semid_ds about;
+    struct msqid_ds queued;
+    check(!semctl(id, 0, IPC_STAT, &about) && about.sem_nsems == 2, "IPC_STAT of semaphores");
+    check(!msgctl(queue, IPC_STAT, &queued) && queued.msg_qnum == 0 && queued.msg_lspid == pid,
+          "IPC_STAT of messages");
+    check(!semctl(id, 0, IPC_RMID) && !msgctl(queue, IPC_RMID, NULL), "IPC_RMID");
+    check(semop(id, &give, 1) == -1 && errno == EINVAL, "semop after IPC_RMID");
+}
+
+/* Changes of files that another program makes, and memory of System V between two programs. */
+static void other_programs(void) {
+    const char *folder = "/tmp/posix-watched", *name = "/tmp/posix-watched/file";
+    union {
+        struct inotify_event event;
+        char bytes[512];
+    } got;
+    unlink(name);
+    rmdir(folder);
+    mkdir(folder, 0700);
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int watch = inotify_add_watch(fd, folder, IN_CREATE | IN_CLOSE_WRITE | IN_DELETE);
+    check(fd >= 0 && watch > 0, "inotify_add_watch");
+    int id = shmget(IPC_PRIVATE, 6000, IPC_CREAT | 0600);
+    volatile int *shared = shmat(id, NULL, 0);
+    check(id >= 0 && shared != (void *)-1 && !shared[1499], "shmget and shmat");
+    if (fd < 0 || shared == (void *)-1) return;
+    pid_t pid = fork();
+    if (!pid) {
+        int file = open(name, O_CREAT | O_WRONLY, 0600);
+        write(file, "x", 1);
+        close(file);
+        shared[1499] = 77;
+        _exit(unlink(name));
+    }
+    struct pollfd wait = {fd, POLLIN, 0};
+    check(poll(&wait, 1, 3000) == 1, "poll of inotify");
+    int status = -1, bytes = 0;
+    waitpid(pid, &status, 0);
+    check(status == 0 && shared[1499] == 77, "memory that another program wrote");
+    check(!ioctl(fd, FIONREAD, &bytes) && bytes == 96, "FIONREAD of inotify");
+    ssize_t count = read(fd, &got, sizeof got);
+    check(count == 96 && got.event.mask == IN_CREATE && !strcmp(got.event.name, "file"),
+          "events of another program");
+    check(read(fd, &got, sizeof got) == -1 && errno == EAGAIN, "no more events");
+    struct shmid_ds about;
+    check(!shmctl(id, IPC_STAT, &about) && about.shm_segsz == 6000 && about.shm_nattch == 1 &&
+              about.shm_cpid == getpid(),
+          "shmctl");
+    check(!shmctl(id, IPC_RMID, NULL) && !shmdt((void *)shared), "end of shared memory");
+    close(fd);
+    rmdir(folder);
+}
+
+/* Shared memory that comes and goes at one address while a thread on another CPU reads there. */
+static struct {
+    volatile int *place;
+    int turn, answered, seen;
+} remap;
+
+static void *remap_reader(void *unused) {
+    (void)unused;
+    for (int turn = 1;; turn++) {
+        /* Without sleeping, so that the thread stays on its CPU. */
+        while (__atomic_load_n(&remap.turn, __ATOMIC_ACQUIRE) < turn) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#else
+            __asm__ volatile("pause");
+#endif
+        }
+        if (!remap.place) return NULL;
+        remap.seen = *remap.place;
+        __atomic_store_n(&remap.answered, turn, __ATOMIC_RELEASE);
+    }
+}
+
+static void remapped(void) {
+    enum { TURNS = 300 };
+    pthread_t reader;
+    int turn = 0, wrong = 0, same = 0;
+    volatile int *before = NULL;
+    check(pthread_create(&reader, NULL, remap_reader, NULL) == 0, "a thread that reads");
+    while (turn < TURNS) {
+        /* It gets its memory while the one before still has some, so that is not the same. */
+        int fd = memfd_create("remap", 0), number = turn + 1;
+        if (fd < 0 || write(fd, &number, sizeof number) != sizeof number) break;
+        if (before) munmap((void *)before, 4096);
+        int *place = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (place == MAP_FAILED) break;
+        same += place == before;
+        before = remap.place = place;
+        __atomic_store_n(&remap.turn, ++turn, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&remap.answered, __ATOMIC_ACQUIRE) < turn) sched_yield();
+        wrong += remap.seen != turn;
+    }
+    remap.place = NULL;
+    __atomic_store_n(&remap.turn, turn + 1, __ATOMIC_RELEASE);
+    pthread_join(reader, NULL);
+    if (before) munmap((void *)before, 4096);
+    if (wrong) printf("%d of %d were old, %d at the same address\n", wrong, TURNS, same);
+    check(turn == TURNS && same > TURNS / 2, "shared memory at the address of the one before");
+    check(wrong == 0, "a thread on another CPU sees the new memory");
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "remap")) {
+        remapped();
+        printf(failures ? "REMAP FAILED (%d)\n" : "REMAP OK\n", failures);
+        return failures != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "terminal")) return on_terminal();
     if (argc > 1 && !strcmp(argv[1], "child")) return child(argc, argv);
     if (argc > 2 && !strcmp(argv[1], "exec")) return replaced(argv);
     if (argc > 2 && !strcmp(argv[1], "say")) return say(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "copy")) return copy();
+    if (argc > 2 && !strcmp(argv[1], "arguments")) return arguments_came(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "time")) {
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        long time = now.tv_sec * 1000L + now.tv_nsec / 1000000;
+        return write(1, &time, sizeof time) != sizeof time;
+    }
+    if (argc > 1 && !strcmp(argv[1], "files")) {
+        large_files();
+        return failures != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "streams")) {
+        streams();
+        arguments();
+        clocks();
+        printf(failures ? "STREAMS FAILED (%d)\n" : "STREAMS OK\n", failures);
+        return failures != 0;
+    }
     /* Only the parts for programs with a display server, for work on them. */
     if (argc > 1 && !strcmp(argv[1], "server")) {
         memory_files();
         local_sockets();
         shared_memory();
         events();
+        other_programs();
+        sysv_messages();
         killed_programs();
         pseudoterminals();
         processes();
@@ -1219,6 +1725,35 @@ int main(int argc, char **argv) {
     waitpid(twin, &status, 0);
     check(twin > 0 && !strcmp(heard, "from the copy") && WEXITSTATUS(status) == 5 && copied == 1,
           "fork with a pipe");
+
+    /* Both use the same pages until one of them writes, or the system does it for them. */
+    size_t many = 300, page = 4096;
+    char *shared_pages = malloc(many * page);
+    memset(shared_pages, 'a', many * page);
+    int back[2], forth[2];
+    pipe(back), pipe(forth);
+    pid_t other = fork();
+    if (other == 0) {
+        char go;
+        read(forth[0], &go, 1);
+        int same = shared_pages[7 * page] == 'a' && shared_pages[9 * page] == 'a';
+        for (size_t i = 0; i < many; i += 2) shared_pages[i * page] = 'c';
+        pid_t third = fork();
+        if (third == 0) _exit(shared_pages[2 * page] == 'c' && shared_pages[3 * page] == 'a' ? 0 : 1);
+        int result = 1;
+        waitpid(third, &result, 0);
+        _exit(same && !result ? 6 : 1);
+    }
+    shared_pages[7 * page] = 'p';
+    write(back[1], "kernel", 6);
+    read(back[0], shared_pages + 9 * page, 6);
+    write(forth[1], "g", 1);
+    waitpid(other, &status, 0);
+    int good = shared_pages[7 * page] == 'p' && !memcmp(shared_pages + 9 * page, "kernel", 6);
+    for (size_t i = 0; i < many; i += 2) good &= shared_pages[i * page] == 'a';
+    check(other > 0 && WEXITSTATUS(status) == 6 && good, "pages after fork");
+    for (int i = 0; i < 2; i++) close(back[i]), close(forth[i]);
+    free(shared_pages);
 
     /* exec: the copy becomes another program with the same process id. */
     pid_t again = fork();
@@ -1389,12 +1924,17 @@ int main(int argc, char **argv) {
     check(sp_ok, "socketpair(AF_UNIX, SOCK_STREAM) bidirectional");
 
     memory_files();
+    large_files();
     local_sockets();
     shared_memory();
     events();
+    other_programs();
+    sysv_messages();
     killed_programs();
     pseudoterminals();
     for_commands();
+    streams();
+    arguments();
     processes();
     for_x11();
 
@@ -1477,6 +2017,7 @@ int main(int argc, char **argv) {
         fpu_smp_ok = fabs(fa - 251.25) < 1e-9 && fabs(fb - 257.5) < 1e-9;
     }
     check(fpu_smp_ok, "SMP concurrent FPU/SSE context save/restore");
+    remapped();
 
     printf(failures ? "POSIX FAILED (%d)\n" : "POSIX OK\n", failures);
     return failures != 0;

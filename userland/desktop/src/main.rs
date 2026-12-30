@@ -4,8 +4,10 @@
 //! Desktop server (`svc.desktop`): shows the windows of all programs, and passes keyboard and
 //! pointer events on to them.
 
+mod dock;
 mod guard;
 mod notify;
+mod pictures;
 mod queue;
 mod screen;
 mod shell;
@@ -14,30 +16,33 @@ mod window;
 
 use core::fmt::Write as _;
 
+use dock::{Dock, Item, Moving, Owner};
 use guard::Guard;
-use libdelta::delta_abi::power::MSG_POWER_STATUS;
+use libdelta::delta_abi::power::{BrightnessPacket, MSG_POWER_BRIGHTNESS, MSG_POWER_STATUS};
 use libdelta::delta_abi::{
-    APP_NAME, AudioPacket, CLIP_DRAGGED, CLIPBOARD_SIZE, DESKTOP_ASKS_CLOSE, DESKTOP_BACKGROUND,
-    DESKTOP_BORDERLESS, DESKTOP_GAME_MODE, DESKTOP_GRAPHICS_HOST, DESKTOP_GUARDIAN, DESKTOP_HIDDEN,
-    DESKTOP_HOLD_BOTTOM, DESKTOP_HOLD_LEFT, DESKTOP_HOLD_RIGHT, DESKTOP_LINUX, DESKTOP_ON_TOP,
-    DESKTOP_POLL_ALL, DESKTOP_POLL_HAND, DESKTOP_POLL_HOVER, DESKTOP_POLL_LOCK, DESKTOP_POLL_RAW,
-    DESKTOP_POLL_TEXT, DESKTOP_POLL_WAIT, DESKTOP_POPUP, DESKTOP_PRESENT_LATER, DESKTOP_RESIZABLE,
-    DesktopPacket, IpcMessage, KILLED_EXIT_CODE, KbdPacket, KeyCode, LAUNCH_COPY, LAUNCH_ERROR,
+    APP_NAME, AudioPacket, CLIP_DRAGGED, CLIPBOARD_SIZE, DESKTOP_ALPHA, DESKTOP_ASKS_CLOSE,
+    DESKTOP_BACKGROUND, DESKTOP_BORDERLESS, DESKTOP_GAME_MODE, DESKTOP_GRAPHICS_HOST,
+    DESKTOP_GUARDIAN, DESKTOP_HIDDEN, DESKTOP_HOLD_BOTTOM, DESKTOP_HOLD_LEFT, DESKTOP_HOLD_RIGHT,
+    DESKTOP_LINUX, DESKTOP_ON_TOP, DESKTOP_POLL_ALL, DESKTOP_POLL_HAND, DESKTOP_POLL_HOVER,
+    DESKTOP_POLL_LOCK, DESKTOP_POLL_MEDIA, DESKTOP_POLL_RAW, DESKTOP_POLL_TEXT, DESKTOP_POLL_WAIT,
+    DESKTOP_POPUP, DESKTOP_PRESENT_LATER, DESKTOP_RESIZABLE, DesktopPacket, ICON_OF_PROGRAM,
+    ICON_OF_WINDOW, IpcMessage, KILLED_EXIT_CODE, KbdPacket, KeyCode, LAUNCH_COPY, LAUNCH_ERROR,
     LAUNCH_FACE, LAUNCH_FOLDER, LAUNCH_FONT, LAUNCH_INFO, LAUNCH_NOTICE, LAUNCH_PACKAGE,
     LAUNCH_PICTURE, LAUNCH_PROGRAM, LAUNCH_SOUND, LAUNCH_TEXT, LAUNCH_WALLPAPER, LAUNCH_WARNING,
     MSG_AUDIO_STATUS, MSG_DESKTOP_ACK, MSG_DESKTOP_CLIP_GET, MSG_DESKTOP_CLIP_SET,
     MSG_DESKTOP_CONNECT, MSG_DESKTOP_DRAG, MSG_DESKTOP_EXIT_TO_SHELL, MSG_DESKTOP_GAME_STATE,
-    MSG_DESKTOP_GRAPHICS, MSG_DESKTOP_LAUNCH, MSG_DESKTOP_MOVE, MSG_DESKTOP_NOTIFY,
-    MSG_DESKTOP_POINTER, MSG_DESKTOP_POLL_KEY, MSG_DESKTOP_POWER, MSG_DESKTOP_PRESENT,
-    MSG_DESKTOP_REFRESH_CFG, MSG_DESKTOP_SET_MENU, MSG_DESKTOP_SET_MODE, MSG_DESKTOP_START_STEP,
-    MSG_DESKTOP_TRAY_POLL, MSG_DESKTOP_TRAY_REMOVE, MSG_DESKTOP_TRAY_SET, MSG_KBD_POINTER,
-    MSG_KBD_READ, MSG_SOUND_SETTINGS, NOTIFY_ACTION, NOTIFY_MAX_ACTIONS, NOTIFY_MAX_TEXT,
-    POINTER_ABS_MAX, POINTER_FLAG_ABSOLUTE, POINTER_FLAG_REPORT, POINTER_FLAG_TOUCHPAD,
-    POINTER_IMAGE_SIZE, POINTER_LOOK_ACROSS, POINTER_LOOK_ARROW, POINTER_LOOK_DOWN,
-    POINTER_LOOK_FALLING, POINTER_LOOK_HAND, POINTER_LOOK_HIDDEN, POINTER_LOOK_IMAGE,
-    POINTER_LOOK_MOVE, POINTER_LOOK_RISING, POINTER_LOOK_TEXT, POWER_CMD_REBOOT,
-    POWER_CMD_SHUTDOWN, PointerPacket, SVC_AUDIO, SVC_DESKTOP, SVC_HOST, SVC_KBD, SVC_SOUNDS,
-    errno, pack_msg, pointer_btn, unpack_msg,
+    MSG_DESKTOP_GRAPHICS, MSG_DESKTOP_ICON, MSG_DESKTOP_LAUNCH, MSG_DESKTOP_MINIMIZE,
+    MSG_DESKTOP_MOVE, MSG_DESKTOP_NOTIFY, MSG_DESKTOP_POINTER, MSG_DESKTOP_POLL_KEY,
+    MSG_DESKTOP_POWER, MSG_DESKTOP_PRESENT, MSG_DESKTOP_REFRESH_CFG, MSG_DESKTOP_SET_MENU,
+    MSG_DESKTOP_SET_MODE, MSG_DESKTOP_START_STEP, MSG_DESKTOP_TRAY_POLL, MSG_DESKTOP_TRAY_REMOVE,
+    MSG_DESKTOP_TRAY_SET, MSG_KBD_POINTER, MSG_KBD_READ, MSG_SOUND_SETTINGS, NOTIFY_ACTION,
+    NOTIFY_MAX_ACTIONS, NOTIFY_MAX_TEXT, POINTER_ABS_MAX, POINTER_FLAG_ABSOLUTE,
+    POINTER_FLAG_REPORT, POINTER_FLAG_TOUCHPAD, POINTER_IMAGE_SIZE, POINTER_LOOK_ACROSS,
+    POINTER_LOOK_ARROW, POINTER_LOOK_DOWN, POINTER_LOOK_FALLING, POINTER_LOOK_HAND,
+    POINTER_LOOK_HIDDEN, POINTER_LOOK_IMAGE, POINTER_LOOK_MOVE, POINTER_LOOK_RISING,
+    POINTER_LOOK_TEXT, POWER_CMD_REBOOT, POWER_CMD_SHUTDOWN, PointerPacket, ProcessInfo, SVC_AUDIO,
+    SVC_DESKTOP, SVC_HOST, SVC_KBD, SVC_POWER, SVC_SOUNDS, errno, pack_msg, pointer_btn,
+    unpack_msg,
 };
 use libdelta::{
     Result, Shm, fs, port_call, port_create, port_recv_timeout, port_reply, port_send,
@@ -52,9 +57,10 @@ use libdelta_ui::motion::Motion;
 use libdelta_ui::sound::{self, Sound};
 use libdelta_ui::{Rect, Text, accounts, linux, menu, settings, shadow, theme, wallpaper};
 use notify::{Hit, NotifyStore};
+use pictures::{Look, Pictures};
 use queue::Event;
 use screen::Screen;
-use shell::{APPS, Dock, End, Glass, Pins, Shape, StartOrder, TOPBAR_HEIGHT, Tabs};
+use shell::{APPS, End, Glass, Pins, Shape, StartOrder, TOPBAR_HEIGHT, Tabs};
 use tray::TrayStore;
 use window::{Edge, MOTION_MS, Part, ProgramMenu, TITLE_HEIGHT, Window};
 
@@ -68,6 +74,8 @@ const BOOT_MAX_MS: u64 = 10_000;
 const MAX_CHILDREN: usize = 48;
 /// [`Child::argument`] of the Wayland server.
 const WAYLAND: &str = "wayland";
+/// That of the program that reads the icons of other programs.
+const ICONS: &str = "icons";
 /// How often programs that ended are looked for.
 const CLEANUP_MS: u64 = 500;
 /// The sound has started after the first time, and is cut off after the second one.
@@ -126,10 +134,11 @@ static UPDATE: &[u8] = include_bytes!(env!("PROGRAM_UPDATE"));
 static PACKAGES: &[u8] = include_bytes!(env!("PROGRAM_PACKAGES"));
 /// Only computers with 64 bits have it, so it is a file of the system.
 const LINUX_TOOL: &str = "/system/bin/linux-tool";
+/// External driver manager stored on the system disk.
+const DRIVERS_TOOL: &str = "/system/apps/Drivers.hsapp/exec";
 
 /// How long a program may take until the screen says that it is starting, and when that ends if
 /// there is no window: it may be one without windows.
-const LAUNCH_HINT_MS: u64 = 350;
 const LAUNCH_MOST_MS: u64 = 45_000;
 
 /// The program that was started last and has no window yet.
@@ -299,8 +308,6 @@ struct Desktop {
     start_glass_pref: bool,
     /// Recently launched program that has not opened a window yet: `(pid, name, started_ms)`.
     launching: Option<Launching>,
-    /// The last picture of the circle that goes round meanwhile.
-    launch_step: u64,
     /// Program of the window that got the last [`KeyCode::KeyDown`] or [`KeyCode::KeyUp`].
     raw_keys_owner: Option<u32>,
     /// Programs with several windows that wait for an event, and until when.
@@ -371,6 +378,8 @@ struct Desktop {
     dock_called: bool,
     /// How it was drawn.
     dock: Dock,
+    /// How it looks while it changes.
+    moving: Moving,
     /// Programs that stay in it.
     pins: Pins,
     start_glass: Glass,
@@ -381,6 +390,9 @@ struct Desktop {
     /// User-installed programs discovered in `/user/apps` (and `/user/<account>/apps`).
     user_apps: [shell::UserApp; shell::MAX_USER_APPS],
     user_app_count: usize,
+    pictures: Pictures,
+    /// What Start and its folder of Linux programs had when their icons were read.
+    icons_known: [Option<u32>; 2],
     /// F2 opens the ★ menu. Otherwise programs get it.
     menu_key: bool,
     /// Of the mouse and of the touchpad.
@@ -463,7 +475,6 @@ fn serve() -> Result<()> {
         blur_pref: 30,
         start_glass_pref: true,
         launching: None,
-        launch_step: 0,
         raw_keys_owner: None,
         readers: [None; 4],
         told_focus: None,
@@ -503,12 +514,15 @@ fn serve() -> Result<()> {
         dock_hides: true,
         dock_called: false,
         dock: Dock::new(area, settings::DOCK_ICON, 0),
+        moving: Moving::new(Dock::new(area, settings::DOCK_ICON, 0)),
         pins: Pins::new(""),
         start_glass: Glass::new(shell::start_max_area(area))?,
         start_glass_live: true,
         start_order: StartOrder::default(),
         user_apps: [shell::UserApp::default(); shell::MAX_USER_APPS],
         user_app_count: 0,
+        pictures: Pictures::new(),
+        icons_known: [None; 2],
         menu_key: true,
         motion: [false, true].map(|pad| Motion::new("", pad)),
         last_place: None,
@@ -636,6 +650,7 @@ impl Desktop {
                 | MSG_DESKTOP_CLIP_GET
                 | MSG_DESKTOP_DRAG
                 | MSG_DESKTOP_MOVE
+                | MSG_DESKTOP_MINIMIZE
                 | MSG_DESKTOP_LAUNCH
                 | MSG_DESKTOP_POWER
                 | MSG_DESKTOP_REFRESH_CFG
@@ -645,6 +660,15 @@ impl Desktop {
         }
         let result = match msg.tag {
             MSG_POWER_STATUS => Ok(DesktopPacket::empty()),
+            MSG_POWER_BRIGHTNESS => {
+                let system = libdelta::process_user(sender as usize) == Ok(0);
+                if let Some(now) = unpack_msg::<BrightnessPacket>(msg).filter(|_| system) {
+                    let percent = u32::from(now.percent);
+                    self.tray
+                        .broadcast(Some(self.user()), KeyCode::Brightness, percent, 0);
+                }
+                Ok(DesktopPacket::empty())
+            }
             MSG_DESKTOP_CONNECT if msg.flags & DESKTOP_GUARDIAN != 0 => {
                 self.connect_guard(sender, &packet)
             }
@@ -687,7 +711,7 @@ impl Desktop {
                 if self.game {
                     flags |= 1 | 4;
                 }
-                let title = game_win.map_or("", Window::title);
+                let title = game_win.map_or("", Window::program_name);
                 let mut reply = DesktopPacket::with_text(title.as_bytes());
                 reply.arg = flags;
                 Ok(reply)
@@ -800,6 +824,7 @@ impl Desktop {
                         window.hovers = msg.flags & DESKTOP_POLL_HOVER != 0;
                         window.pointer_locked = msg.flags & DESKTOP_POLL_LOCK != 0;
                         window.raw_keys = msg.flags & DESKTOP_POLL_RAW != 0;
+                        window.media_keys = msg.flags & DESKTOP_POLL_MEDIA != 0;
                         window.pointer = Shape::Program(match msg.flags {
                             flags if flags & DESKTOP_POLL_TEXT != 0 => Pointer::Text,
                             flags => Pointer::hand(flags & DESKTOP_POLL_HAND != 0),
@@ -832,10 +857,22 @@ impl Desktop {
             }
             MSG_DESKTOP_DRAG => self.drag_file(sender, &packet),
             MSG_DESKTOP_MOVE => self.hold((sender, packet.key_ch), msg.flags),
+            MSG_DESKTOP_MINIMIZE => {
+                let owner = (sender, packet.key_ch);
+                let find = |w: &Option<Window>| {
+                    w.as_ref()
+                        .is_some_and(|w| w.is(owner) && w.visible() && w.parent.is_none())
+                };
+                if let Some(index) = self.windows.iter().position(find) {
+                    self.minimize(index);
+                }
+                Ok(DesktopPacket::empty())
+            }
             MSG_DESKTOP_POINTER => self.set_pointer((sender, packet.key_ch), &packet),
+            MSG_DESKTOP_ICON => self.set_icon((sender, packet.key_ch), &packet),
             MSG_DESKTOP_EXIT_TO_SHELL => {
                 match packet.key_ch {
-                    0 => self.remove(sender),
+                    0 => self.close_all_of(sender),
                     sub => self.close_one((sender, sub)),
                 }
                 Ok(DesktopPacket::empty())
@@ -998,7 +1035,7 @@ impl Desktop {
         self.start_glass_live = !self.game_active && self.start_glass_pref;
         let cols = settings::get(&settings, "start_cols")
             .and_then(|v| v.parse().ok())
-            .unwrap_or(5);
+            .unwrap_or(shell::START_COLUMNS);
         let rows = settings::get(&settings, "start_rows")
             .and_then(|v| v.parse().ok())
             .unwrap_or(4);
@@ -1024,6 +1061,8 @@ impl Desktop {
             // What one person has copied is not for the next one.
             if core::mem::replace(&mut self.clip_user, user) != user {
                 self.clips.iter_mut().for_each(|clip| clip.1 = 0);
+                self.pictures.forget_programs();
+                self.icons_known = [None; 2];
                 self.clean_temporary(user);
             }
         }
@@ -1260,6 +1299,7 @@ impl Desktop {
             && let Some(window) = &mut self.windows[index]
         {
             window.set_next(frame, (w, h), room, borderless);
+            window.alpha = flags & DESKTOP_ALPHA != 0;
             window.flags = flags;
             if owner.1 > 0 {
                 window.resizable = flags & DESKTOP_RESIZABLE != 0;
@@ -1309,6 +1349,7 @@ impl Desktop {
         window.resizable = flags & DESKTOP_RESIZABLE != 0;
         window.on_top = flags & DESKTOP_ON_TOP != 0;
         window.borderless = borderless;
+        window.alpha = flags & DESKTOP_ALPHA != 0;
         window.game_mode = flags & DESKTOP_GAME_MODE != 0;
         window.flags = flags;
         window.used = self.last_used;
@@ -1319,7 +1360,15 @@ impl Desktop {
         let awaited = |l: &Launching| l.pid as u64 == pid || (l.linux && linux);
         if self.launching.as_ref().is_some_and(awaited) {
             self.launching = None;
-            self.screen.change(self.launch_hint_area());
+            if self.effects && !self.in_game_mode() {
+                let win_num = self.windows[free].as_ref().map_or(0, |w| w.number);
+                let owner = self
+                    .child(pid)
+                    .and_then(|c| c.app)
+                    .filter(|app| self.pins.list().contains(app))
+                    .map_or(Owner::Window(win_num), Owner::App);
+                self.moving.bounce(owner, self.now);
+            }
         }
         self.sync_game_mode();
         self.arrange(free);
@@ -1369,6 +1418,7 @@ impl Desktop {
         if let Some(window) = self.windows.iter_mut().flatten().find(|w| w.is(owner)) {
             window.set_next(frame, (w, h), room, true);
             window.place_at(x, y);
+            window.alpha = flags & DESKTOP_ALPHA != 0;
             window.flags = flags;
             return Ok(reply);
         }
@@ -1378,6 +1428,7 @@ impl Desktop {
         let content = Rect::new(x, y, w, h);
         let mut window = Window::new(owner.0, self.last_number, request, frame, content);
         (window.parent, window.borderless) = (Some(number), true);
+        window.alpha = flags & DESKTOP_ALPHA != 0;
         window.flags = flags;
         window.away = self.is_away(owner.0);
         self.windows[free] = Some(window);
@@ -1449,6 +1500,10 @@ impl Desktop {
             "Fonts" => FONTS,
             "Update" => UPDATE,
             "Packages" => PACKAGES,
+            "Drivers" => {
+                file = fs::read(DRIVERS_TOOL)?;
+                &file
+            }
             "Linux" => {
                 file = fs::read(LINUX_TOOL)?;
                 &file
@@ -1491,7 +1546,7 @@ impl Desktop {
     fn start_tests(&mut self) -> Result<()> {
         let program = fs::read(TESTS_PROGRAM).or_else(|error| {
             // The first account got the desktop with the program.
-            let file = fs::read(vfs_core::accounts::FILE)?;
+            let file = fs::read(vfs_core::accounts::LIST)?;
             let text = core::str::from_utf8(&file).unwrap_or("");
             let mut found = Err(error);
             for account in vfs_core::accounts::all(text) {
@@ -1641,6 +1696,10 @@ impl Desktop {
         if children.any(|c| &*c.argument == WAYLAND && c.user == user) {
             return Ok(());
         }
+        // Its programs may have icons there.
+        if self.icons_known[1].is_none() && linux::is_ready() {
+            self.ask_icons(shell::Folder::Linux, 0);
+        }
         let elf = fs::read("/system/bin/wayland")?;
         let free = self.children.iter_mut().find(|c| c.is_none());
         *free.ok_or(errno::ENOMEM)? = Some(Child {
@@ -1704,6 +1763,9 @@ impl Desktop {
         let menu = self.windows[index].as_ref().filter(|w| w.parent.is_some());
         let menu = menu.map(Window::covered);
         let number = self.windows[index].take().map(|window| window.number);
+        number
+            .into_iter()
+            .for_each(|n| self.pictures.forget_window(n));
         self.windows[index..].rotate_left(1);
         if number.is_some() && number == self.grabbed() {
             (self.grab, self.snap) = (Grab::None, None);
@@ -1715,11 +1777,13 @@ impl Desktop {
     fn close_one(&mut self, owner: (u64, u8)) {
         let mut windows = self.windows.iter_mut().flatten();
         if let Some(window) = windows.find(|w| w.is(owner)) {
-            (window.gone, window.closing) = (true, true);
+            // The user may have closed it, and then it vanishes already.
+            let closing = core::mem::replace(&mut window.closing, true);
+            window.gone = true;
             if window.parent.is_some() {
                 return self.screen.change(window.covered());
             }
-            if window.ready && !window.away {
+            if window.ready && !window.away && !closing {
                 window.motion = Some(window::Motion::new(uptime_ms(), true, None));
                 sound::play(Sound::Close);
             }
@@ -1802,18 +1866,37 @@ impl Desktop {
         }
     }
 
+    /// A program needs none of its windows any more. They vanish as when the user closes them.
+    fn close_all_of(&mut self, pid: u64) {
+        let mut subs = [None; MAX_WINDOWS];
+        let windows = self.windows.iter().flatten();
+        let own = windows.filter(|w| w.pid == pid && !w.gone);
+        for (place, window) in subs.iter_mut().zip(own) {
+            *place = Some(window.sub);
+        }
+        for sub in subs.into_iter().flatten() {
+            self.close_one((pid, sub));
+        }
+        self.remove_rest(pid);
+    }
+
     fn remove(&mut self, pid: u64) {
         if self.is_guard(pid) {
             self.close_guard();
-        }
-        if self.home.as_ref().is_some_and(|home| home.pid == pid) {
-            self.home = None;
-            self.screen.change(self.screen.area);
         }
         for index in (0..MAX_WINDOWS).rev() {
             if self.windows[index].as_ref().is_some_and(|w| w.pid == pid) {
                 self.remove_window(index);
             }
+        }
+        self.remove_rest(pid);
+    }
+
+    /// What a program has besides windows.
+    fn remove_rest(&mut self, pid: u64) {
+        if self.home.as_ref().is_some_and(|home| home.pid == pid) {
+            self.home = None;
+            self.screen.change(self.screen.area);
         }
         self.change_notices(|n| n.forget_questions(pid));
         if self.tray.remove(pid) {
@@ -1859,10 +1942,6 @@ impl Desktop {
         self.screen.change(self.screen.area);
     }
 
-    fn launch_hint_area(&self) -> Rect {
-        launch_hint_rect(self.screen.area)
-    }
-
     /// Whether the focused window currently holds pointer lock (cursor hidden & centered).
     fn pointer_locked(&self) -> bool {
         !self.locked()
@@ -1882,10 +1961,6 @@ impl Desktop {
             let alive = self.children.iter().flatten().any(|c| c.pid == pid);
             if !alive || elapsed >= LAUNCH_MOST_MS {
                 self.launching = None;
-                self.screen.change(self.launch_hint_area());
-            } else if elapsed >= LAUNCH_HINT_MS && elapsed / 60 != self.launch_step {
-                self.launch_step = elapsed / 60;
-                self.screen.change(self.launch_hint_area());
             }
         }
         // In game mode animations get about 20 pictures a second, so that games get the rest.
@@ -2171,24 +2246,236 @@ impl Desktop {
         self.windows[self.other(position).1?].as_ref()
     }
 
+    fn slot_owner(&self, slot: usize) -> Owner {
+        if slot == 0 {
+            return Owner::Start;
+        }
+        match self.pins.list().get(slot - 1) {
+            Some(app) => Owner::App(*app),
+            None => Owner::Window(self.slot_window(slot).map_or(0, |window| window.number)),
+        }
+    }
+
+    /// Takes the dock one step further.
+    fn move_dock(&mut self) {
+        let slowly = self.effects && !self.in_game_mode();
+        let launching = self.launching;
+        let pinned_starting = launching
+            .filter(|new| !new.linux)
+            .and_then(|new| APPS.iter().position(|app| *app.name == *new.name))
+            .filter(|app| self.pins.list().contains(app))
+            .map(Owner::App);
+        let extra_starting = launching.filter(|_| pinned_starting.is_none());
+        let starting = pinned_starting.or_else(|| extra_starting.map(|_| Owner::Starting));
+        if !self.moving.waits(starting) && !self.screen.changed() {
+            return;
+        }
+        let mut items = [Item::START; dock::SLOTS];
+        let base_count =
+            (self.dock.count + 1).min(items.len() - usize::from(extra_starting.is_some()));
+        for (slot, item) in items[..base_count].iter_mut().enumerate().skip(1) {
+            let window = slot.checked_sub(self.pins.list().len() + 1);
+            let window = window.and_then(|position| self.other(position).1);
+            *item = Item {
+                owner: self.slot_owner(slot),
+                look: match (window, self.slot_app(slot)) {
+                    (Some(index), _) => self.look(index),
+                    (_, Some(app)) => Look::Drawn(APPS[app].icon),
+                    _ => Look::default(),
+                },
+                linux: self
+                    .slot_window(slot)
+                    .is_some_and(|w| w.flags & DESKTOP_LINUX != 0),
+                open: (0..MAX_WINDOWS).any(|index| self.in_slot(index, slot)),
+            };
+        }
+        let mut count = base_count;
+        if let Some(new) = extra_starting
+            && count < items.len()
+        {
+            let name: &str = &new.name;
+            let look = APPS
+                .iter()
+                .find(|app| app.name == name)
+                .map(|app| Look::Drawn(app.icon))
+                .or_else(|| {
+                    let prefix = if new.linux { "linux:" } else { "app:" };
+                    self.pictures.program(prefix, name)
+                })
+                .or_else(|| icons::program(name).map(Look::Drawn))
+                .unwrap_or_else(|| Look::letter(name));
+            items[count] = Item {
+                owner: Owner::Starting,
+                look,
+                linux: new.linux,
+                open: false,
+            };
+            count += 1;
+        }
+        let changed = self
+            .moving
+            .follow(self.dock, &items[..count], starting, self.now, slowly);
+        self.screen.change_top(changed);
+    }
+
+    /// Icon of window `index`.
+    fn look(&mut self, index: usize) -> Look {
+        let Some(window) = &self.windows[index] else {
+            return Look::default();
+        };
+        if let Some(look) = window.look {
+            return look;
+        }
+        let look = self.find_look(window);
+        if let Some(window) = &mut self.windows[index] {
+            window.look = Some(look);
+        }
+        look
+    }
+
+    /// Its own icon, the one of its program, or a letter.
+    fn find_look(&self, window: &Window) -> Look {
+        if let Some(own) = self.pictures.window(window.number) {
+            return own;
+        }
+        if let Some(app) = self.child(window.pid).and_then(|child| child.app) {
+            return Look::Drawn(APPS[app].icon);
+        }
+        let drawn = |name: &str| icons::program(name).map(Look::Drawn);
+        if !window.program.is_empty() {
+            let mut names = window.program.lines();
+            let known = |name| {
+                self.pictures
+                    .program("linux:", name)
+                    .or_else(|| drawn(name))
+            };
+            let first = names.clone().next().unwrap_or("");
+            return names.find_map(known).unwrap_or_else(|| Look::letter(first));
+        }
+        let mut list = [ProcessInfo::default(); 64];
+        let count = libdelta::processes(&mut list).unwrap_or(0);
+        let mut list = list[..count.min(64)].iter();
+        let process = list.find(|process| u64::from(process.pid) == window.pid);
+        let name = process.map(|p| &p.name[..usize::from(p.name_len).min(p.name.len())]);
+        let name = name.and_then(|name| core::str::from_utf8(name).ok());
+        let name = name.unwrap_or("");
+        let name = name.split_once(".hsapp").map_or(name, |(name, _)| name);
+        let program = self.pictures.program("app:", name).or_else(|| drawn(name));
+        program.unwrap_or_else(|| {
+            Look::letter(if name.is_empty() {
+                window.title()
+            } else {
+                name
+            })
+        })
+    }
+
+    /// An icon has come, or a window says which program it belongs to.
+    fn set_icon(&mut self, owner: (u64, u8), packet: &DesktopPacket) -> Result<DesktopPacket> {
+        match packet.arg {
+            ICON_OF_PROGRAM => {
+                let child = self.child(owner.0);
+                if !child.is_some_and(|c| &*c.argument == ICONS && c.user == self.user()) {
+                    return Err(errno::EPERM);
+                }
+                self.pictures.take_program(packet)?;
+                self.windows
+                    .iter_mut()
+                    .flatten()
+                    .for_each(|window| window.look = None);
+                for app in &mut self.user_apps[..self.user_app_count] {
+                    app.find_look(&self.pictures);
+                }
+                if matches!(self.menu, Menu::Start(_)) {
+                    let area = shell::start_area(self.screen.area, self.start_count());
+                    self.screen.change_top(area);
+                }
+            }
+            ICON_OF_WINDOW => {
+                let mut windows = self.windows.iter_mut().flatten();
+                let window = windows.find(|w| w.is(owner)).ok_or(errno::ENOENT)?;
+                if packet.shm_id != 0 {
+                    self.pictures.take_window(window.number, packet)?;
+                }
+                window.set_program(packet.text_str());
+                window.look = None;
+                self.screen.change(shell::topbar_area(self.screen.area));
+            }
+            _ => return Err(errno::EINVAL),
+        }
+        self.screen.change_top(self.moving.rest());
+        Ok(DesktopPacket::empty())
+    }
+
+    /// Lets the program for that read the icons of the installed programs, if there are others than
+    /// the last time. `sum` stands for what `folder` has.
+    fn ask_icons(&mut self, folder: shell::Folder, sum: u32) {
+        let last = &mut self.icons_known[usize::from(folder == shell::Folder::Linux)];
+        if last.replace(sum) == Some(sum) {
+            return;
+        }
+        let user = self.user();
+        let start = || -> Result<usize> {
+            let elf = fs::read("/system/bin/app-icons")?;
+            spawn("app-icons", "app-icons", &elf, &[])
+        };
+        let free = self.children.iter_mut().find(|c| c.is_none());
+        let Some(free) = free else {
+            return;
+        };
+        match start() {
+            Ok(pid) => {
+                *free = Some(Child {
+                    pid,
+                    app: None,
+                    argument: Text::from(ICONS),
+                    kind: 0,
+                    user,
+                });
+            }
+            Err(code) => println!("[screen] The icons were not read: error {code}"),
+        }
+    }
+
+    /// The programs in the open folder of Start have changed: finds their icons.
+    fn look_at_apps(&mut self, folder: shell::Folder) {
+        let mix = |sum: u32, byte: u8| (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+        let mut sum = self.user();
+        for app in &mut self.user_apps[..self.user_app_count] {
+            app.find_look(&self.pictures);
+            if matches!(app.kind, shell::Kind::Program | shell::Kind::Linux { .. }) {
+                sum = app.path.bytes().chain(app.file.bytes()).fold(sum, mix);
+            }
+        }
+        if sum != self.user() {
+            self.ask_icons(folder, sum);
+        }
+    }
+
     fn slot_name(&self, slot: usize) -> Text<64> {
         Text::from(match (self.slot_window(slot), self.slot_app(slot)) {
             _ if slot == 0 => "Start",
-            (Some(window), _) => window.title(),
+            (Some(window), _) => window.program_name(),
             (_, app) => app.map_or("", |app| APPS[app].label()),
         })
     }
 
     /// Name of the program whose window is active, for the menu under it.
-    fn app_title(&self) -> Text<40> {
+    fn app_title(&self) -> Text<64> {
         let window = self.focus().and_then(|i| self.windows[i].as_ref());
-        Text::from(window.map_or("", Window::title))
+        Text::from(window.map_or("", Window::program_name))
     }
 
     /// Does what an entry of the menu under the name of the program says.
     fn choose_app(&mut self, item: usize) {
         let Some(index) = self.focus() else { return };
-        let name = Text::<64>::from(self.windows[index].as_ref().map_or("", Window::name));
+        let name = |window: &Window| {
+            Text::<64>::from(match window.program.is_empty() {
+                true => window.name(),
+                false => window.program_name(),
+            })
+        };
+        let name = self.windows[index].as_ref().map_or(Text::default(), name);
         let mut with = |program: &str| {
             if let Err(code) = self.launch(program, &name) {
                 println!("[screen] {program} did not start: error {code}");
@@ -2286,7 +2573,7 @@ impl Desktop {
 
     fn tab(&self, index: usize) -> Rect {
         let title = self.focus().and_then(|i| self.windows[i].as_ref());
-        shell::tab_area(title.map_or("", Window::title), &self.tabs(), index)
+        shell::tab_area(title.map_or("", Window::program_name), &self.tabs(), index)
     }
 
     /// What a menu in the top bar belongs to: a menu of the program, or 0 for Window and 1 for Help.
@@ -2479,11 +2766,13 @@ impl Desktop {
             name: Text::from("Terminal"),
             path: Text::default(),
             kind: shell::Kind::LinuxTerminal,
+            ..Default::default()
         };
         list[1] = shell::UserApp {
             name: Text::from("Linux"),
             path: Text::default(),
             kind: shell::Kind::LinuxTool,
+            ..Default::default()
         };
         let mut count = 2;
         let mut folder = Text::<140>::from(&*linux::root());
@@ -2511,6 +2800,8 @@ impl Desktop {
                     kind: shell::Kind::Linux {
                         terminal: entry.terminal,
                     },
+                    file: Text::from(name.trim_end_matches(".desktop")),
+                    look: Look::default(),
                 };
                 count += 1;
             }
@@ -2518,6 +2809,7 @@ impl Desktop {
         list[2..count].sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         self.user_apps = list;
         self.user_app_count = count;
+        self.look_at_apps(shell::Folder::Linux);
     }
 
     /// Scans `/user/apps` (and `/user/<account>/apps`) for user-installed `.hsapp` bundles or ELFs.
@@ -2537,6 +2829,7 @@ impl Desktop {
                 name: Text::from("Linux"),
                 path: Text::default(),
                 kind: shell::Kind::LinuxFolder,
+                ..Default::default()
             };
             count = 1;
         }
@@ -2602,13 +2895,19 @@ impl Desktop {
                     continue;
                 }
                 let kind = shell::Kind::Program;
-                list[count] = shell::UserApp { name, path, kind };
+                list[count] = shell::UserApp {
+                    name,
+                    path,
+                    kind,
+                    ..Default::default()
+                };
                 count += 1;
             }
         }
         list[first..count].sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         self.user_apps = list;
         self.user_app_count = count;
+        self.look_at_apps(shell::Folder::Main);
     }
 
     fn launch_user_app(&mut self, app: shell::UserApp) {
@@ -3119,6 +3418,28 @@ impl Desktop {
             return self
                 .tray
                 .broadcast(Some(self.user()), KeyCode::Volume, u32::from(ch), 0);
+        }
+        if key == KeyCode::Media {
+            // The player that was used last, wherever it is.
+            let windows = self.windows.iter_mut().flatten();
+            let player = windows
+                .filter(|w| w.media_keys && !w.away && !w.gone)
+                .max_by_key(|w| w.used);
+            if let Some(player) = player {
+                player.send(Event::key(key, ch));
+            }
+            return;
+        }
+        if key == KeyCode::Brightness {
+            // Its driver tells the new brightness later.
+            if let Ok(power) = service_lookup(SVC_POWER) {
+                let ask = BrightnessPacket {
+                    change: ch,
+                    ..BrightnessPacket::default()
+                };
+                let _ = port_send(power, &pack_msg(MSG_POWER_BRIGHTNESS, &ask));
+            }
+            return;
         }
         if self.is_guarded() {
             return self.guard_key(key, ch);
@@ -4012,6 +4333,7 @@ impl Desktop {
             }
             self.dock = dock;
         }
+        self.move_dock();
         let below = self.screen.take_below();
         if !below
             .intersect(shell::topbar_area(self.screen.area))
@@ -4019,7 +4341,7 @@ impl Desktop {
         {
             self.topbar_glass.forget();
         }
-        if !below.intersect(dock.area()).is_empty() {
+        if !below.intersect(self.moving.rest()).is_empty() {
             self.dock_glass.forget();
         }
         let live = match self.menu {
@@ -4119,6 +4441,7 @@ impl Desktop {
             || self.menu != Menu::None
             || self.guard.is_some()
             || self.snap.is_some()
+            || !self.moving.area().intersect(area).is_empty()
             || self.notifs.any(self.user())
             || !matches!(self.grab, Grab::None | Grab::Content(_))
         {
@@ -4143,7 +4466,10 @@ impl Desktop {
             return area.intersect(self.screen.area);
         }
         let topbar = shell::topbar_area(self.screen.area);
-        let dock = self.dock.area();
+        let dock = match self.moving.area() {
+            hidden if hidden.is_empty() => hidden,
+            _ => self.moving.rest(),
+        };
         let start = self.menu_area(self.menu);
         let panels = [
             (topbar, &self.topbar_glass),
@@ -4220,20 +4546,7 @@ impl Desktop {
         let names = !self.locked() && !matches!(self.menu, Menu::Dock(..));
         let label = self.slot.filter(|slot| *slot <= slots && names);
         let label = label.map(|slot| (slot, self.slot_name(slot)));
-        // Slots with an open window.
-        let dots: [bool; APPS.len() + MAX_WINDOWS + 1] = core::array::from_fn(|slot| {
-            (0..MAX_WINDOWS).any(|i| slot > 0 && self.in_slot(i, slot))
-        });
-
-        let icons: [&Icon; APPS.len() + MAX_WINDOWS] = core::array::from_fn(|i| {
-            let app = self.slot_app(i + 1).filter(|_| i < slots);
-            app.map_or(&icons::APP, |app| APPS[app].icon)
-        });
-        let linux: [bool; APPS.len() + MAX_WINDOWS] = core::array::from_fn(|i| {
-            let window = self.slot_window(i + 1).filter(|_| i < slots);
-            window.is_some_and(|w| w.flags & DESKTOP_LINUX != 0)
-        });
-
+        let under = self.slot.map(|slot| self.slot_owner(slot));
         let menu_area = match self.menu_cover(self.menu).intersect(area) {
             visible if visible.is_empty() => Rect::new(0, 0, 0, 0),
             visible => visible,
@@ -4342,7 +4655,7 @@ impl Desktop {
         }
         if !locked && !shell::topbar_area(screen).intersect(area).is_empty() {
             let title = focus.and_then(|i| self.windows[i].as_ref());
-            let title = title.map_or("", Window::title);
+            let title = title.map_or("", Window::program_name);
             let open = match self.menu {
                 Menu::Bar(bar, _) => shell::Open::Tab(bar),
                 Menu::Tray(tray, _) => shell::Open::Tray(tray),
@@ -4361,26 +4674,15 @@ impl Desktop {
                 scratch,
             );
         }
-        if !locked && !dock.area().intersect(area).is_empty() {
+        if !locked {
             let start = matches!(self.menu, Menu::Start(_));
-            shell::dock(
-                &mut canvas,
-                &dock,
-                &icons[..slots],
-                start,
-                self.slot,
-                &mut self.dock_glass,
-                scratch,
-            );
-            for (i, _) in linux.iter().enumerate().filter(|linux| *linux.1) {
-                shell::linux_mark(&mut canvas, dock.slot(i + 1));
-            }
-            for (slot, _) in dots.iter().enumerate().filter(|dot| *dot.1) {
-                shell::dock_dot(&mut canvas, &dock, slot);
-            }
+            let glass = &mut self.dock_glass;
+            let pictures = &self.pictures;
+            self.moving
+                .draw(&mut canvas, under, start, pictures, glass, scratch);
         }
         if let Some((slot, name)) = label {
-            shell::dock_label(&mut canvas, &dock, slot, &name);
+            dock.draw_label(&mut canvas, slot, &name);
         }
         if !locked {
             let open = self.menu == Menu::Notices;
@@ -4408,7 +4710,7 @@ impl Desktop {
                     &mut canvas,
                     screen,
                     &self.start_order,
-                    &self.user_apps[..self.user_app_count],
+                    (&self.user_apps[..self.user_app_count], &self.pictures),
                     selected,
                     &mut self.start_glass,
                     scratch,
@@ -4443,47 +4745,15 @@ impl Desktop {
             self.notifs
                 .draw(&mut canvas, screen, user, area, blur, flight, scratch);
         }
-        if !locked
-            && let Some(Launching { name, started, .. }) = self.launching
-            && self.now.saturating_sub(started) >= LAUNCH_HINT_MS
-        {
-            let pill = launch_hint_rect(screen);
-            if !pill.intersect(area).is_empty() {
-                canvas.rounded(pill, 10, libdelta_ui::PANEL, 240);
-                canvas.outline(pill, 10, libdelta_ui::ACCENT);
-                let elapsed = self.now.saturating_sub(started);
-                let ring = Rect::new(pill.x + 8, pill.y + (pill.h - 20) / 2, 20, 20);
-                shell::busy(&mut canvas, ring, elapsed / 60);
-                let mut text = Text::<96>::default();
-                let name = shell::translated(&name);
-                let _ = match elapsed {
-                    // Long enough to wonder whether anything happens.
-                    5000.. => write!(
-                        text,
-                        "{} {name}… {} s",
-                        tr("Still starting", "Nadal uruchamiam:"),
-                        elapsed / 1000
-                    ),
-                    _ => write!(text, "{} {name}…", tr("Starting", "Uruchamiam:")),
-                };
-                let pill = Rect::new(pill.x + 30, pill.y, pill.w - 38, pill.h);
-                canvas.text_centered(&libdelta_ui::font::BOLD, pill, &text, libdelta_ui::TEXT);
-            }
-        }
         if let Some(guard) = &mut self.guard {
             guard.draw(&mut canvas, area.intersect(screen), self.now, flight);
         }
     }
 }
 
-fn launch_hint_rect(screen: Rect) -> Rect {
-    let w = 340.min(screen.w - 24);
-    Rect::new((screen.w - w) / 2, TOPBAR_HEIGHT + 10, w, 30)
-}
-
-/// How many accounts `/user/accounts` has.
+/// How many accounts there are.
 fn count_accounts() -> usize {
-    let Ok(file) = fs::read(vfs_core::accounts::FILE) else {
+    let Ok(file) = fs::read(vfs_core::accounts::LIST) else {
         return 0;
     };
     let text = core::str::from_utf8(&file).unwrap_or("");

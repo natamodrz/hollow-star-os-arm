@@ -24,13 +24,14 @@ pub enum Cursor {
 }
 
 /// The upper left part of a picture, as the desktop wants it.
-pub fn copy(buffer: &Buffer) -> Vec<u32> {
+pub fn copy(buffer: &Buffer, scale: i32) -> Vec<u32> {
     let mut pixels = vec![0; SIDE * SIDE];
-    let width = (buffer.width as usize).min(SIDE);
+    let logical = buffer.logical_area(scale);
+    let width = (logical.w as usize).min(SIDE);
+    let height = (logical.h as usize).min(SIDE);
     let mut row = [0; SIDE * 4];
-    for y in 0..(buffer.height as usize).min(SIDE) {
-        let from = buffer.offset + y * buffer.stride;
-        buffer.map.copy(from, &mut row[..width * 4]);
+    for y in 0..height {
+        buffer.copy_scaled_row(0, y as i32, width as i32, scale, &mut row[..width * 4]);
         for (to, from) in pixels[y * SIDE..]
             .iter_mut()
             .zip(row[..width * 4].as_chunks().0)
@@ -77,6 +78,7 @@ impl Server {
         let Some(window) = self.pointer.filter(|place| place.client == client) else {
             return;
         };
+        let window = self.window_of(window);
         let from_x11 = self.is_x11(client);
         let Some(cursor) = self.clients[client].as_ref().and_then(|c| c.cursor) else {
             return;

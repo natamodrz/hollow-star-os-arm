@@ -1,11 +1,14 @@
 /* Signals, time, terminal settings and other small calls, for C programs (libdelta-posix). */
 #include <errno.h>
+#include <stdarg.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,9 +38,9 @@ long __delta_memory_pages(void);
 long sysconf(int name) {
     switch (name) {
     case _SC_PAGESIZE: return 4096;
-    case _SC_OPEN_MAX: return 256;
+    case _SC_OPEN_MAX: return 512;
     case _SC_CLK_TCK: return 100;
-    case _SC_ARG_MAX: return 4088;
+    case _SC_ARG_MAX: return 2 << 20;
     case _SC_NPROCESSORS_CONF:
     case _SC_NPROCESSORS_ONLN: return __delta_cpu_count();
     case _SC_PHYS_PAGES: return __delta_memory_pages();
@@ -109,6 +112,7 @@ speed_t cfgetispeed(const struct termios *t) { return t->c_ispeed; }
 int cfsetospeed(struct termios *t, speed_t s) { t->c_ospeed = s; return 0; }
 int cfsetispeed(struct termios *t, speed_t s) { t->c_ispeed = s; return 0; }
 
+int __delta_watch_size(int fd);
 int __delta_pty_size(int fd, unsigned short *columns, unsigned short *rows, int set);
 
 int ioctl(int fd, unsigned long request, ...) {
@@ -132,6 +136,11 @@ int ioctl(int fd, unsigned long request, ...) {
         return 0;
     }
     if (request == FIONREAD && out && !isatty(fd)) {
+        int size = __delta_watch_size(fd);
+        if (size >= 0) {
+            *(int *)out = size;
+            return 0;
+        }
         char waiting[4096];
         ssize_t count = recv(fd, waiting, sizeof waiting, MSG_PEEK | MSG_DONTWAIT);
         if (count < 0 && errno != EAGAIN) return -1;
@@ -227,4 +236,53 @@ clock_t clock(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (clock_t)(now.tv_sec * 1000000 + now.tv_nsec / 1000);
+}
+
+/* Semaphores and messages of System V. The rest is in src/semaphores.rs. */
+static long finished(long result) {
+    if (result >= 0) return result;
+    errno = (int)-result;
+    return -1;
+}
+
+int semctl(int id, int semaphore, int command, ...) {
+    void *argument = NULL;
+    switch (command) {
+    case IPC_SET:
+    case IPC_STAT:
+    case IPC_INFO:
+    case GETALL:
+    case SETALL:
+    case SETVAL: {
+        va_list args;
+        va_start(args, command);
+        argument = va_arg(args, void *);
+        va_end(args);
+    }
+    }
+    return (int)finished(delta_semctl(id, semaphore, command, argument));
+}
+
+int semtimedop(int id, struct sembuf *steps, size_t count, const struct timespec *limit) {
+    long long ms = -1;
+    if (limit) {
+        if (limit->tv_sec < 0 || limit->tv_nsec < 0 || limit->tv_nsec > 999999999)
+            return (int)finished(-EINVAL);
+        /* Never shorter than asked for. */
+        ms = limit->tv_sec > 1000000000 ? -1
+                                        : limit->tv_sec * 1000LL + (limit->tv_nsec + 999999) / 1000000;
+    }
+    return (int)finished(delta_semop(id, steps, count, ms));
+}
+
+int semop(int id, struct sembuf *steps, size_t count) {
+    return (int)finished(delta_semop(id, steps, count, -1));
+}
+
+int msgsnd(int id, const void *message, size_t size, int flags) {
+    return (int)finished(delta_msgsnd(id, message, size, flags));
+}
+
+ssize_t msgrcv(int id, void *message, size_t most, long type, int flags) {
+    return finished(delta_msgrcv(id, message, most, type, flags));
 }

@@ -7,8 +7,8 @@
 
 mod bus;
 mod ehci;
-mod hid;
 mod host;
+mod i2c_hid;
 mod input;
 mod network;
 mod ohci;
@@ -32,13 +32,13 @@ use core::fmt::{self, Write};
 
 use ehci::Ehci;
 use libdelta::delta_abi::{
-    ControllerInfo, IpcMessage, KbdDiagPacket, MSG_IRQ_NOTIFY, MSG_KBD_ACK, MSG_SD_ACK,
+    ControllerInfo, I2C_DW, IpcMessage, KbdDiagPacket, MSG_IRQ_NOTIFY, MSG_KBD_ACK, MSG_SD_ACK,
     MSG_SD_FLUSH, MSG_SD_INFO, MSG_SD_READ, MSG_SD_WRITE, MSG_USB_FRAMES, MSG_USB_WAKE, SVC_USB,
     SdIoPacket, USB_EHCI, USB_OHCI, USB_XHCI, errno, pack_msg, unpack_msg,
 };
 use libdelta::{
-    Result, Shm, port_create, port_recv_timeout, port_reply, println, process_user,
-    service_register, sleep, uptime_ms, usb_controller,
+    Result, Shm, may_use_sectors, port_create, port_recv_timeout, port_reply, println,
+    process_user, service_register, sleep, uptime_ms, usb_controller,
 };
 use libdelta_ui::Text;
 use network::Link;
@@ -75,12 +75,22 @@ macro_rules! with {
 #[unsafe(no_mangle)]
 fn delta_main() -> usize {
     let mut buses = [const { None }; MAX_BUSES];
+    let mut i2c_buses = [const { None }; MAX_BUSES];
     // Programs can ask here what is connected.
     let port = port_create(8).and_then(|port| service_register(SVC_USB, port).map(|()| port));
     let controllers = || (0..).map_while(|index| usb_controller(index).ok());
     // All memory is allocated first, because `init` compares free memory.
     let mut free = buses.iter_mut();
+    let mut free_i2c = i2c_buses.iter_mut();
     for controller in controllers() {
+        if controller.kind == I2C_DW {
+            if let Ok(Some(dev)) = i2c_hid::Bus::open(controller.virt_base)
+                && let Some(slot) = free_i2c.next()
+            {
+                *slot = Some(dev);
+            }
+            continue;
+        }
         match open(&controller) {
             Ok(None) => {}
             Ok(opened) => {
@@ -108,6 +118,9 @@ fn delta_main() -> usize {
             for bus in buses.iter_mut().flatten() {
                 with!(bus, bus => bus.exchange(link));
             }
+        }
+        for i2c in i2c_buses.iter_mut().flatten() {
+            i2c.tick();
         }
         match port {
             Ok(port) => {
@@ -157,7 +170,10 @@ fn use_disk(msg: &IpcMessage, buses: &mut [Option<AnyBus>]) {
     let mut reply = IpcMessage::new(MSG_SD_ACK);
     if let Some(mut request) = unpack_msg::<SdIoPacket>(msg) {
         let mut buses = buses.iter_mut().flatten();
-        let result = if request.status < 0 {
+        let allowed = msg.tag == MSG_SD_INFO || may_use_sectors(msg.sender_pid);
+        let result = if !allowed {
+            Err(errno::EPERM)
+        } else if request.status < 0 {
             // The number of a disk in the list of all disks.
             let mut left = -1 - request.status;
             let mut found = Err(errno::ENODEV);

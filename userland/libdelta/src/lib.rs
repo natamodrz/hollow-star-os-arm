@@ -5,7 +5,10 @@
 //!
 //! A program defines `#[unsafe(no_mangle)] fn delta_main() -> usize` and returns its exit code.
 
+mod batch;
+pub mod firmware;
 pub mod fs;
+pub mod gpu;
 pub mod guardian;
 pub mod host3d;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -16,7 +19,7 @@ mod shm;
 
 use core::arch::asm;
 use core::fmt;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub use delta_abi;
 use delta_abi::{
@@ -159,6 +162,147 @@ pub fn pci_devices(out: &mut [delta_abi::PciDeviceInfo]) -> Result<usize> {
     unsafe { syscall(SyscallId::PciDevices, args) }
 }
 
+/// A connected USB device reported by `svc.usb`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbDevice {
+    pub vendor: u16,
+    pub product: u16,
+    pub class: u8,
+}
+
+/// Lists connected USB devices from `svc.usb`. Returns how many were written.
+pub fn usb_devices(out: &mut [UsbDevice]) -> usize {
+    let Ok(port) = service_lookup(delta_abi::SVC_USB) else {
+        return 0;
+    };
+    let mut written = 0;
+    for line in 0..=u8::MAX {
+        if written >= out.len() {
+            break;
+        }
+        let mut req = delta_abi::KbdDiagPacket::empty();
+        req.line = line;
+        let reply = port_call(port, &delta_abi::pack_msg(delta_abi::MSG_KBD_DIAG, &req));
+        let Some(reply) = reply
+            .ok()
+            .and_then(|msg| delta_abi::unpack_msg::<delta_abi::KbdDiagPacket>(&msg))
+        else {
+            break;
+        };
+        if line >= reply.count {
+            break;
+        }
+        let len = usize::from(reply.len).min(reply.text.len());
+        let Ok(text) = core::str::from_utf8(&reply.text[..len]) else {
+            continue;
+        };
+        // Format from drv-usb: "device <vendor:04x>:<product:04x> <class> <speed> <mib>"
+        let mut parts = text.split_ascii_whitespace();
+        if parts.next() != Some("device") {
+            continue;
+        }
+        let Some((v, p)) = parts.next().and_then(|id| id.split_once(':')) else {
+            continue;
+        };
+        let Ok(vendor) = u16::from_str_radix(v, 16) else {
+            continue;
+        };
+        let Ok(product) = u16::from_str_radix(p, 16) else {
+            continue;
+        };
+        let class = parts.next().and_then(|c| c.parse::<u8>().ok()).unwrap_or(0);
+        out[written] = UsbDevice {
+            vendor,
+            product,
+            class,
+        };
+        written += 1;
+    }
+    written
+}
+
+/// Sends a [`delta_abi::PciRequest`] for the caller's own assigned PCI device (Standard edition).
+pub fn pci_control(req: &mut delta_abi::PciRequest) -> Result<()> {
+    let args = [req as *mut delta_abi::PciRequest as usize, 0, 0, 0];
+    // SAFETY: `req` is a valid writable `PciRequest` for the duration of the syscall.
+    unsafe { syscall(SyscallId::PciControl, args) }.map(drop)
+}
+
+/// Returns `(phys, size, flags)` for BAR `bar` (`0..=5`) of the caller's assigned PCI device.
+pub fn pci_bar_info(device_index: u32, bar: u8) -> Result<(u64, u64, u32)> {
+    let mut req = delta_abi::PciRequest {
+        op: delta_abi::PCI_OP_BAR_INFO,
+        device_index,
+        bar_or_offset: u32::from(bar),
+        ..Default::default()
+    };
+    pci_control(&mut req)?;
+    Ok((req.arg0, req.arg1, req.flags))
+}
+
+/// Maps `bytes` (`0` = full BAR) at `offset` in BAR `bar` of the caller's assigned PCI device.
+/// Set `write_combining = true` for VRAM/framebuffer BARs (PAT Write-Combining).
+/// Returns `(virt_addr, mapped_bytes)`.
+pub fn pci_map_bar(
+    device_index: u32,
+    bar: u8,
+    offset: u64,
+    bytes: u64,
+    write_combining: bool,
+) -> Result<(usize, usize)> {
+    let mut req = delta_abi::PciRequest {
+        op: delta_abi::PCI_OP_MAP_BAR,
+        device_index,
+        bar_or_offset: u32::from(bar),
+        flags: if write_combining {
+            delta_abi::PCI_MAP_WC
+        } else {
+            0
+        },
+        arg0: offset,
+        arg1: bytes,
+    };
+    pci_control(&mut req)?;
+    Ok((req.arg0 as usize, req.arg1 as usize))
+}
+
+/// Reads a 32-bit PCI configuration register of the caller's assigned PCI device.
+pub fn pci_cfg_read(device_index: u32, offset: u8) -> Result<u32> {
+    let mut req = delta_abi::PciRequest {
+        op: delta_abi::PCI_OP_CFG_READ,
+        device_index,
+        bar_or_offset: u32::from(offset),
+        ..Default::default()
+    };
+    pci_control(&mut req)?;
+    Ok(req.arg0 as u32)
+}
+
+/// Writes a 32-bit PCI configuration register (Command `0x04` or capability space `>= 0x40`).
+pub fn pci_cfg_write(device_index: u32, offset: u8, value: u32) -> Result<()> {
+    let mut req = delta_abi::PciRequest {
+        op: delta_abi::PCI_OP_CFG_WRITE,
+        device_index,
+        bar_or_offset: u32::from(offset),
+        arg0: u64::from(value),
+        ..Default::default()
+    };
+    pci_control(&mut req)
+}
+
+/// Enables PCI MSI on the caller's assigned PCI device and binds it to `port`.
+/// Returns the allocated MSI IRQ number (`16..24`).
+pub fn pci_enable_msi(device_index: u32, port: usize) -> Result<u8> {
+    let mut req = delta_abi::PciRequest {
+        op: delta_abi::PCI_OP_ENABLE_MSI,
+        device_index,
+        arg0: port as u64,
+        ..Default::default()
+    };
+    pci_control(&mut req)?;
+    Ok(req.arg0 as u8)
+}
+
 /// Starts a driver from disk with PCI device `index` of [`pci_devices`] (Standard edition, only
 /// for `init`).
 pub fn spawn_driver(name: &str, elf: &[u8], index: usize) -> Result<usize> {
@@ -265,6 +409,13 @@ pub fn kernel_console(what: u32, size: u32, place: u64, value: u64) -> Result<u6
     Ok(request.value)
 }
 
+/// Whether process `pid` may read and write sectors of disks, past the rights to files: programs of
+/// the system and the kernel console. For drivers of disks.
+pub fn may_use_sectors(pid: u64) -> bool {
+    let console = || kernel_console(delta_abi::kernel_console::IS_ALLOWED, 0, pid, 0);
+    process_user(pid as usize) == Ok(0) || console() == Ok(1)
+}
+
 /// Whether programs made for Linux may run. `ENOSYS` if this computer cannot run them. An administrator
 /// changes it with [`fs::allow_linux`].
 pub fn linux_allowed() -> Result<bool> {
@@ -362,8 +513,34 @@ pub fn try_wait_pid(pid: usize) -> Result<usize> {
 
 /// Date and time. `None` if the PC has no working clock.
 pub fn clock() -> Option<ClockPacket> {
+    exact_clock().map(|(time, _)| time)
+}
+
+/// Like [`clock`], with the milliseconds since that second began.
+pub fn exact_clock() -> Option<(ClockPacket, u32)> {
     let port = service_lookup(SVC_CLOCK).ok()?;
-    unpack_msg(&port_call(port, &IpcMessage::new(MSG_CLOCK_READ)).ok()?)
+    let reply = port_call(port, &IpcMessage::new(MSG_CLOCK_READ)).ok()?;
+    Some((unpack_msg(&reply)?, reply.flags.min(999)))
+}
+
+/// Seconds since 1970 (UTC).
+pub fn unix_time(clock: &ClockPacket) -> i64 {
+    let (year, month, day) = (
+        i64::from(clock.year),
+        i64::from(clock.month),
+        i64::from(clock.day),
+    );
+    // Days since 1970 of the civil date (proleptic Gregorian).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let of_era = y - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let of_era_days = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    let days = era * 146_097 + of_era_days - 719_468;
+    days * 86400
+        + i64::from(clock.hour) * 3600
+        + i64::from(clock.minute) * 60
+        + i64::from(clock.second)
 }
 
 /// Sets the hardware clock (UTC). When `from_ntp` is true, `svc.clock` also records the time of
@@ -385,7 +562,38 @@ pub fn last_clock_sync() -> Option<ClockPacket> {
 }
 
 pub fn uptime_ms() -> u64 {
-    sys_caps().map_or(0, |caps| caps.uptime_ms)
+    match shown_uptime() {
+        Some(uptime) => uptime.load(Ordering::Acquire),
+        None => sys_caps().map_or(0, |caps| caps.uptime_ms),
+    }
+}
+
+/// Where the kernel shows the uptime, so that nobody has to ask. On 64-bit computers.
+#[cfg(target_arch = "x86_64")]
+fn shown_uptime() -> Option<&'static AtomicU64> {
+    /// The address, [`UNKNOWN`] at first, or [`NOWHERE`] with an older kernel.
+    static PLACE: AtomicUsize = AtomicUsize::new(UNKNOWN);
+    const UNKNOWN: usize = 0;
+    const NOWHERE: usize = 1;
+    let mut place = PLACE.load(Ordering::Relaxed);
+    if place == UNKNOWN {
+        let mut found = 0_u64;
+        // SAFETY: the kernel writes one `u64`.
+        let done = unsafe {
+            let to = &raw mut found as usize;
+            syscall(SyscallId::Foreign, [delta_abi::FOREIGN_CLOCK, to, 0, 0])
+        };
+        place = done.map_or(NOWHERE, |_| found as usize);
+        PLACE.store(place, Ordering::Relaxed);
+    }
+    // SAFETY: the kernel maps an aligned `u64` there for every program, for good, and only the kernel
+    // changes it.
+    (place != NOWHERE).then(|| unsafe { &*(place as *const AtomicU64) })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn shown_uptime() -> Option<&'static AtomicU64> {
+    None
 }
 
 /// Fills `out` with unpredictable numbers for keys: the cycle counter around switches to other
@@ -687,14 +895,21 @@ pub fn swap_info() -> [u32; 4] {
     info
 }
 
-/// Becomes the program that keeps the swap file, of `pages` pages. Only for the system.
+/// Has the program that keeps the swap file look again at the size that is wanted. Returns when the
+/// new file is there. `ENOMEM` if the programs need the old one. Only for the system user.
+pub fn swap_change() -> Result<()> {
+    call(SyscallId::Swap, [delta_abi::SWAP_CHANGE, 0, 0, 0]).map(drop)
+}
+
+/// Becomes the program that keeps the swap file, of `pages` pages, or `0` for none so far. Only for
+/// the system.
 pub fn swap_start(pages: usize) -> Result<()> {
     call(SyscallId::Swap, [delta_abi::SWAP_START, pages, 0, 0]).map(drop)
 }
 
 /// Tells the kernel whether the last job went well and waits for the next one: kind
 /// ([`delta_abi::SWAP_READ`] or [`delta_abi::SWAP_WRITE`]), first page in the file and number of
-/// pages, which are at the beginning of `buffer`.
+/// pages, which are at the beginning of `buffer`. `EAGAIN` after [`swap_change`].
 pub fn swap_next(buffer: &mut [u8], good: bool) -> Result<(u32, u32, u32)> {
     assert!(buffer.len() >= delta_abi::SWAP_PAGES * 4096);
     let mut job = [0u32; 4];

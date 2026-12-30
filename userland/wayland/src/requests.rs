@@ -13,6 +13,7 @@ use libdelta::println;
 use crate::client::{Client, DISPLAY, INVALID_METHOD, INVALID_OBJECT, NO_MEMORY, Object, Refusal};
 use crate::clipboard::{Kind, Then};
 use crate::cursor::{self, Cursor};
+use crate::layers::{RECTANGLES, Region};
 use crate::popup::{Rule, sane};
 use crate::screen::{self, Window};
 use crate::surface::{Area, Buffer, Link, Role, Surface};
@@ -21,7 +22,7 @@ use crate::wire::{HEAD, Reader};
 use crate::{Place, Server};
 
 /// What programs can bind: name and version. The number is the place in this list and one.
-const GLOBALS: [(&str, u32); 9] = [
+const GLOBALS: [(&str, u32); 13] = [
     ("wl_compositor", 4),
     ("wl_shm", 1),
     ("wl_seat", 5),
@@ -31,6 +32,11 @@ const GLOBALS: [(&str, u32); 9] = [
     ("wl_data_device_manager", 3),
     ("zwp_primary_selection_device_manager_v1", 1),
     ("wp_cursor_shape_manager_v1", 1),
+    ("wl_subcompositor", 1),
+    // How GTK 3 asks who draws the title bar.
+    ("org_kde_kwin_server_decoration_manager", 1),
+    ("zwp_relative_pointer_manager_v1", 1),
+    ("zwp_pointer_constraints_v1", 1),
 ];
 
 /// `wl_seat` has a pointer and a keyboard.
@@ -42,7 +48,7 @@ const ACTIVATED: u32 = 4;
 /// `zxdg_toplevel_decoration_v1`: the desktop draws the title bar.
 const SERVER_SIDE: u32 = 2;
 /// Most callbacks of one surface that wait.
-const FRAMES: usize = 256;
+pub const FRAMES: usize = 256;
 
 type Done = Result<(), Refusal>;
 
@@ -110,19 +116,27 @@ impl Server {
             Next::Clipboard(then) => match then {
                 Then::Nothing => {}
                 Then::Select(kind, source) => self.set_selection(client, kind, source),
-                Then::Send(kind, to) => self.send_text(kind, to),
+                Then::Send(kind, mime, to) => self.send_data(kind, &mime, to),
                 Then::Tell(kind) => {
                     if self.focus.is_some_and(|focus| focus.client == client) {
                         self.offer(kind);
                     }
                 }
+                Then::StartDrag(source, origin, icon) => {
+                    self.start_drag(client, source, origin, icon);
+                }
+                Then::DragAccept(mime) => self.drag_accept(client, mime),
+                Then::DragActions(dnd, pref) => self.drag_actions(client, dnd, pref),
+                Then::DragReceive(mime, fd) => self.drag_receive(client, &mime, fd),
+                Then::DragFinish => self.drag_finish(client),
+                Then::DragOfferDestroyed(offer) => self.drag_offer_destroyed(client, offer),
             },
         }
         Ok(())
     }
 
     /// A window is gone, and with it the keyboard and the pointer. The program knows that.
-    fn forget(&mut self, place: Place) {
+    pub fn forget(&mut self, place: Place) {
         if let Some(x) = self.x11.as_mut().filter(|x| x.client == place.client) {
             x.unlink(place.surface);
         }
@@ -185,8 +199,8 @@ impl Server {
         client.event(xdg, 0).uint(serial);
     }
 
-    /// Everything that was asked for a surface counts from now on.
-    fn commit(&mut self, place: Place) -> Done {
+    /// [`Self::commit`] of a surface that lies in no other one.
+    pub fn commit_window(&mut self, place: Place) -> Done {
         let from_x11 = self.is_x11(place.client);
         let opened = self.next_serial();
         let Some(surface) = self.surface(place) else {
@@ -200,6 +214,14 @@ impl Server {
         if pending.geometry.is_some() {
             surface.geometry = pending.geometry;
         }
+        if let Some(scale) = pending.scale {
+            surface.scale = scale;
+        }
+        if let Some(opaque) = pending.opaque_region {
+            surface.opaque_region = opaque;
+        }
+        let scale = surface.buffer_scale();
+        let damage = Surface::logical_damage(scale, pending.damage, pending.damage_buffer);
         let xdg = surface.xdg.unwrap_or(0);
         match surface.role {
             Role::Window(_) => {}
@@ -224,7 +246,7 @@ impl Server {
                         if new {
                             surface.opened = opened;
                         }
-                        self.show(place, &buffer, pending.damage);
+                        self.show(place, &buffer, damage);
                         self.release(place, Some(id));
                         let shown = self.surface(place).is_some_and(|s| s.window.is_some());
                         if new && !shown {
@@ -243,7 +265,7 @@ impl Server {
                 surface.role = Role::Cursor(x - pending.offset.0, y - pending.offset.1);
                 if let Some(new) = pending.buffer {
                     surface.image = match &new {
-                        Some((_, buffer)) => crate::cursor::copy(buffer),
+                        Some((_, buffer)) => crate::cursor::copy(buffer, scale),
                         None => Vec::new(),
                     };
                     self.release(place, new.map(|b| b.0));
@@ -259,7 +281,7 @@ impl Server {
                         surface.shown = true;
                     }
                     Some(Some((id, buffer))) => {
-                        self.show(place, &buffer, pending.damage);
+                        self.show(place, &buffer, damage);
                         self.release(place, Some(id));
                     }
                 }
@@ -274,7 +296,7 @@ impl Server {
                 }
                 return Ok(());
             }
-            Role::None => {
+            Role::None | Role::Layer | Role::DragIcon => {
                 surface.shown = true;
                 self.release(place, pending.buffer.flatten().map(|b| b.0));
                 return Ok(());
@@ -300,7 +322,7 @@ impl Server {
                 if !surface.acknowledged {
                     return Err((xdg, 3, "a picture before ack_configure"));
                 }
-                self.show(place, &buffer, pending.damage);
+                self.show(place, &buffer, damage);
                 self.release(place, Some(id));
             }
         }
@@ -342,13 +364,17 @@ impl Server {
         let Some(surface) = self.surface(place) else {
             return;
         };
-        let frame = surface.frame_of(buffer);
-        let (size, style) = ((frame.w, frame.h), surface.style());
+        let scale = surface.buffer_scale();
+        let all = buffer.logical_area(scale);
+        let frame = surface.frame_of(all);
+        let alpha = surface.is_transparent(buffer, frame, parent.is_some());
+        let (size, style) = ((frame.w, frame.h), surface.style(alpha));
         let old = surface.window.as_ref();
         let same = old.is_some_and(|w| w.wanted == size && w.style == style && w.parent == parent);
         let mut smaller = None;
         if !same {
-            let number = surface.window.as_ref().map(|w| w.number).or(number);
+            let old_number = surface.window.as_ref().map(|w| w.number);
+            let number = old_number.or(number);
             let Some(number) = number else {
                 return;
             };
@@ -356,6 +382,9 @@ impl Server {
                 Ok(window) => {
                     let granted = (window.width, window.height);
                     smaller = (granted != size).then_some(granted);
+                    if old_number.is_none() {
+                        window.set_icon(&surface.program, surface.icon.as_ref());
+                    }
                     surface.window = Some(window);
                 }
                 Err(code) => {
@@ -365,7 +394,6 @@ impl Server {
                 }
             }
         }
-        let all = Area::new(0, 0, buffer.width, buffer.height);
         let damage = if same { damage } else { Some(all) };
         surface.shown = false;
         surface.paint(buffer, damage.unwrap_or(Area::new(0, 0, 0, 0)));
@@ -425,15 +453,19 @@ impl Client {
                         surface.linux = linux;
                         Object::Surface(surface)
                     }
-                    1 => Object::Region,
+                    1 => Object::Region(Region::new()),
                     _ => return unknown,
                 };
                 self.add(new, object)?;
             }
-            Object::Region => match code {
+            Object::Region(region) => match code {
                 0 => self.remove(id),
-                // Windows are rectangles here.
-                1 | 2 => {}
+                1 | 2 => {
+                    let new = (code == 1, area(args)?);
+                    if region.len() < RECTANGLES {
+                        region.push(new);
+                    }
+                }
                 _ => return unknown,
             },
             Object::Shm if code == 0 => {
@@ -449,10 +481,11 @@ impl Client {
                     let new = uint(args)?;
                     let shape = [int(args)?, int(args)?, int(args)?, int(args)?];
                     // `argb8888` or `xrgb8888`: windows cannot be seen through.
-                    if uint(args)? > 1 {
+                    let format = uint(args)?;
+                    if format > 1 {
                         return Err((id, 0, "unknown format"));
                     }
-                    let buffer = Buffer::new(map, shape);
+                    let buffer = Buffer::new(map, shape, format == 1);
                     let buffer = buffer.ok_or((id, 1, "a buffer outside the memory"))?;
                     self.add(new, Object::Buffer(Rc::new(buffer)))?;
                 }
@@ -477,6 +510,11 @@ impl Client {
             }
             Object::Surface(surface) => match code {
                 0 => {
+                    self.end_layer(id);
+                    self.end_layers_in(id);
+                    let Some(surface) = self.surface(id) else {
+                        return unknown;
+                    };
                     // Its callbacks have nothing to wait for.
                     let mut frames = core::mem::take(&mut surface.frames);
                     frames.append(&mut surface.pending.frames);
@@ -499,10 +537,14 @@ impl Client {
                         surface.pending.offset = offset;
                     }
                 }
-                // The scale is always 1, so both kinds of damage are the same.
-                2 | 9 => {
+                2 => {
                     let new = area(args)?;
                     let old = &mut surface.pending.damage;
+                    *old = Some(old.map_or(new, |old| old.with(new)));
+                }
+                9 => {
+                    let new = area(args)?;
+                    let old = &mut surface.pending.damage_buffer;
                     *old = Some(old.map_or(new, |old| old.with(new)));
                 }
                 3 => {
@@ -513,9 +555,35 @@ impl Client {
                     surface.pending.frames.push(callback);
                     self.add(callback, Object::Callback)?;
                 }
-                4 | 5 => {}
+                4 => {
+                    let region = uint(args)?;
+                    let opaque = match self.get(region) {
+                        Some(Object::Region(region)) => Some(Rc::new(region.clone())),
+                        _ => None,
+                    };
+                    if let Some(surface) = self.surface(id) {
+                        surface.pending.opaque_region = Some(opaque);
+                    }
+                }
+                5 => {
+                    let region = uint(args)?;
+                    let reach = match self.get(region) {
+                        Some(Object::Region(region)) => Some(Rc::new(region.clone())),
+                        _ => None,
+                    };
+                    if let Some(surface) = self.surface(id) {
+                        surface.pending.reach = Some(reach);
+                    }
+                }
                 6 => return Ok(Next::Commit(id)),
-                7 | 8 => {}
+                7 => {}
+                8 => {
+                    let scale = int(args)?;
+                    if scale <= 0 {
+                        return Err((id, 0, "invalid buffer scale"));
+                    }
+                    surface.pending.scale = Some(scale);
+                }
                 _ => return unknown,
             },
             Object::Seat(version) => {
@@ -547,7 +615,8 @@ impl Client {
                         surface.role = Role::Cursor(x, y);
                         if let Some((buffer, picture)) = surface.held.take() {
                             // Of Xwayland, which was drawn first.
-                            surface.image = crate::cursor::copy(&picture);
+                            let scale = surface.buffer_scale();
+                            surface.image = crate::cursor::copy(&picture, scale);
                             self.event(buffer, 0);
                         }
                         self.cursor = Some(Cursor::Surface(number));
@@ -608,6 +677,15 @@ impl Client {
             | Object::DataDevice(_)
             | Object::Source(..)
             | Object::Offer(_) => return Ok(Next::Clipboard(self.clipboard(id, code, args)?)),
+            Object::Subcompositor => match code {
+                0 => self.remove(id),
+                1 => self.add_layer(id, args)?,
+                _ => return unknown,
+            },
+            Object::Layer(surface) => {
+                let surface = *surface;
+                self.change_layer(id, surface, code, args)?;
+            }
             Object::Shapes => match code {
                 0 => self.remove(id),
                 // Also for the pen of a tablet, which there is none.
@@ -623,6 +701,42 @@ impl Client {
                 }
                 _ => return unknown,
             },
+            Object::RelativePointerManager => match code {
+                0 => self.remove(id),
+                1 => {
+                    let (new, _pointer) = (uint(args)?, uint(args)?);
+                    self.add(new, Object::RelativePointer)?;
+                }
+                _ => return unknown,
+            },
+            Object::RelativePointer if code == 0 => self.remove(id),
+            Object::PointerConstraints => match code {
+                0 => self.remove(id),
+                1 | 2 => {
+                    let (new, surface, _pointer, _region, _lifetime) = (
+                        uint(args)?,
+                        uint(args)?,
+                        uint(args)?,
+                        uint(args)?,
+                        uint(args)?,
+                    );
+                    let obj = if code == 1 {
+                        Object::LockedPointer(surface)
+                    } else {
+                        Object::ConfinedPointer(surface)
+                    };
+                    self.add(new, obj)?;
+                    // Acknowledge lock/confinement immediately on the active surface.
+                    self.event(new, 0);
+                }
+                _ => return unknown,
+            },
+            Object::LockedPointer(_) | Object::ConfinedPointer(_) => match code {
+                0 => self.remove(id),
+                // `set_cursor_position_hint` / `set_region`
+                1 | 2 => {}
+                _ => return unknown,
+            },
             Object::Decorations => match code {
                 0 => self.remove(id),
                 1 => {
@@ -634,6 +748,16 @@ impl Client {
                     self.add(new, Object::Decoration(surface))?;
                     self.event(new, 0).uint(SERVER_SIDE);
                 }
+                _ => return unknown,
+            },
+            Object::OldDecorations if code == 0 => {
+                let new = uint(args)?;
+                self.add(new, Object::OldDecoration)?;
+                self.event(new, 0).uint(SERVER_SIDE);
+            }
+            Object::OldDecoration => match code {
+                0 => self.remove(id),
+                1 => drop(self.event(id, 0).uint(SERVER_SIDE)),
                 _ => return unknown,
             },
             Object::Decoration(surface) => {
@@ -683,7 +807,14 @@ impl Client {
             "zwp_primary_selection_device_manager_v1" => {
                 self.add(new, Object::DataManager(Kind::Selected))?;
             }
+            "org_kde_kwin_server_decoration_manager" => {
+                self.add(new, Object::OldDecorations)?;
+                self.event(new, 0).uint(SERVER_SIDE);
+            }
+            "wl_subcompositor" => self.add(new, Object::Subcompositor)?,
             "wp_cursor_shape_manager_v1" => self.add(new, Object::Shapes)?,
+            "zwp_relative_pointer_manager_v1" => self.add(new, Object::RelativePointerManager)?,
+            "zwp_pointer_constraints_v1" => self.add(new, Object::PointerConstraints)?,
             _ => self.add(new, Object::Decorations)?,
         }
         Ok(())
@@ -812,6 +943,12 @@ impl Client {
                     window.set_title(&surface.title);
                 }
             }
+            3 => {
+                surface.program = String::from(args.text().ok_or(WRONG_ARGUMENTS)?);
+                if let Some(window) = &surface.window {
+                    window.set_icon(&surface.program, surface.icon.as_ref());
+                }
+            }
             5 => {
                 if let Some(window) = &surface.window {
                     window.follow_pointer(0);
@@ -857,8 +994,14 @@ impl Client {
                 };
                 return Ok(Next::Configure(number, new));
             }
-            // The parent, the name of the program, its menu, minimizing.
-            1 | 3 | 4 | 13 => {}
+            // The parent, its menu.
+            1 | 4 => {}
+            // Minimizing (`xdg_toplevel.set_minimized`).
+            13 => {
+                if let Some(window) = &surface.window {
+                    window.minimize();
+                }
+            }
             _ => return Err((id, INVALID_METHOD, "unknown request")),
         }
         Ok(Next::Nothing)

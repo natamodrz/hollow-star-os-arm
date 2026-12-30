@@ -8,7 +8,8 @@ mod drivers;
 
 use libdelta::delta_abi::{
     DesktopPacket, IpcMessage, MSG_DESKTOP_CONNECT, MSG_DESKTOP_REFRESH_CFG,
-    MSG_DESKTOP_START_STEP, SVC_DESKTOP, SVC_GUARDIAN, SVC_UART, SVC_VFS, pack_msg,
+    MSG_DESKTOP_START_STEP, SVC_DESKTOP, SVC_GUARDIAN, SVC_NETFS, SVC_PIPE, SVC_UART, SVC_VFS,
+    pack_msg,
 };
 use libdelta::{
     fs, port_call, println, service_lookup, sleep_ms, spawn_elf, sys_caps, wait_for_service,
@@ -39,7 +40,7 @@ fn delta_main() -> usize {
     let cpus = sys_caps().map_or(0, |caps| caps.cpu_count);
     println!("[status] Milestone M5 OK ({cpus} CPUs)");
     drivers::start();
-    // After the checks, which compare free memory. It ends by itself when there is no swap file.
+    // After the checks, which compare free memory. Without a swap file it waits until there is one.
     if let Err(code) = spawn_elf("swapd", SWAPD) {
         println!("[init]   Cannot start the pager: error {code}");
     }
@@ -69,17 +70,19 @@ fn show_step(step: u64) {
 
 /// Starts the file server and waits until it has checked all disks.
 fn start_files() {
-    // Pipes between programs in C, which nothing waits for.
-    if let Err(code) = spawn_elf("pipes", PIPES) {
-        println!("[init]   Cannot start the pipe server: error {code}");
+    // Pipes between programs in C; wait for registration so lazy `.bss` pages settle before checks.
+    match spawn_elf("pipes", PIPES) {
+        Ok(_) => _ = wait_for_service(SVC_PIPE),
+        Err(code) => println!("[init]   Cannot start the pipe server: error {code}"),
     }
     if let Err(code) = spawn_elf("vfsd", VFSD) {
         println!("[init]   Cannot start the file server: error {code}");
         return;
     }
     // Connects to other computers only when the user asks for it.
-    if let Err(code) = spawn_elf("netfs", NETFS) {
-        println!("[init]   Cannot start the server of network drives: error {code}");
+    match spawn_elf("netfs", NETFS) {
+        Ok(_) => _ = wait_for_service(SVC_NETFS),
+        Err(code) => println!("[init]   Cannot start the server of network drives: error {code}"),
     }
     // Asks before a program gets the rights of the system.
     match spawn_elf("guardian", GUARDIAN) {

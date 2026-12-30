@@ -15,14 +15,14 @@ use delta_abi::{
 use elf_core::{ElfError, Program, Segment};
 use hal_core::{Device, DeviceKind, DeviceList, PAGE_SIZE, PhysAddr, PortRange};
 
-use crate::arch::paging::{Access, Space, USER_END};
+use crate::arch::paging::{Access, Missing, SPACE_END, Space, USER_END};
 use crate::mem::{phys_to_virt, pmm};
 use crate::sched::{self, Priority, ThreadId};
 use crate::sync::IrqSpinLock;
 use crate::{arch, foreign, ipc, shm, swap};
 
 pub const MAX_PROCESSES: usize = 64;
-const MAX_USER_THREADS: usize = 128;
+const MAX_USER_THREADS: usize = sched::MAX_THREADS;
 const FIRST_SECONDARY_TID: usize = 1 << 20;
 pub use delta_abi::KILLED_EXIT_CODE;
 
@@ -38,6 +38,13 @@ const MACHINE: u16 = EM_AARCH64;
 const PROGRAM_AREA: Range<usize> = PAGE_SIZE..0x2000_0000;
 pub const SHM_AREA: Range<usize> = 0x2000_0000..0x5000_0000;
 const VM_AREA: Range<usize> = 0x5000_0000..0x7000_0000;
+/// For programs that choose their addresses themselves ([`vm_map_at`]): foreign code on 64-bit CPUs,
+/// which reserves gigabytes. Empty on others.
+const WIDE_AREA: Range<usize> = if cfg!(target_arch = "x86_64") {
+    (1_u64 << 32) as usize..SPACE_END
+} else {
+    0..0
+};
 const STACK_TOP: usize = USER_END - PAGE_SIZE;
 /// The stack grows up to 1 MiB; the first pages are there from the beginning.
 const STACK_PAGES: usize = 256;
@@ -454,7 +461,8 @@ fn load_segment(space: Space, segment: &Segment<'_>) -> Result<(), isize> {
     copy_pages(space, start, segment.data, size, access)
 }
 
-/// Maps zeroed pages for `size` bytes at `start` and copies `data` to their beginning.
+/// Maps zeroed pages for `size` bytes at `start` and copies `data` to their beginning. Whole pages behind
+/// it, such as tables without contents, come with the first access.
 fn copy_pages(
     space: Space,
     start: usize,
@@ -462,7 +470,18 @@ fn copy_pages(
     size: usize,
     access: Access,
 ) -> Result<(), isize> {
-    for page in (start & !(PAGE_SIZE - 1)..start + size).step_by(PAGE_SIZE) {
+    let end = start + size;
+    let first_empty = (start + data.len()).next_multiple_of(PAGE_SIZE);
+    if access == Access::ReadWrite && first_empty < end {
+        let pages = (end - first_empty).div_ceil(PAGE_SIZE);
+        let reserved = space.reserve_at(first_empty, pages, access);
+        reserved.ok_or(errno::ENOMEM)?;
+    }
+    let mapped_end = match access {
+        Access::ReadWrite => end.min(first_empty),
+        _ => end,
+    };
+    for page in (start & !(PAGE_SIZE - 1)..mapped_end).step_by(PAGE_SIZE) {
         let from = page.max(start);
         let to = (page + PAGE_SIZE).min(start + data.len());
         let is_whole = to.checked_sub(from) == Some(PAGE_SIZE);
@@ -654,7 +673,8 @@ pub fn fork(state: arch::UserState) -> isize {
     let me = current();
     // Read first: the lock must not be held while this waits.
     let pages = TABLE.lock().get(me.pid).map_or(0, |p| p.pages);
-    swap::make_room(pages + 64);
+    // For the tables. Pages get frames of their own when somebody writes to them.
+    swap::make_room(pages / 256 + 64);
     let fpu = arch::fpu::capture_current();
     let Some(space) = me.space.copy_private() else {
         return errno::ENOMEM;
@@ -795,38 +815,26 @@ pub fn exit(code: usize) -> ! {
     }
 
     // Stop all other threads sharing `me.space` before tearing down the page tables.
-    let mut others = [None; MAX_USER_THREADS + 1];
-    let mut n_others = 0usize;
-    {
-        let mut table = TABLE.lock();
-        if let Some(process) = table.get(me.pid)
-            && let Some(main_t) = process.thread
-            && main_t != me.thread
-        {
-            others[n_others] = Some(main_t);
-            n_others += 1;
-        }
+    let first = TABLE.lock().get(me.pid).and_then(|process| process.thread);
+    if let Some(first) = first.filter(|first| *first != me.thread) {
+        sched::kill(first);
     }
-    {
-        let mut threads = THREADS.lock();
-        for slot in &mut threads.slots {
-            if slot.tid != 0 && slot.pid == me.pid {
-                if let Some(t) = slot.thread
-                    && t != me.thread
-                {
-                    others[n_others] = Some(t);
-                    n_others += 1;
-                }
-                if let Some(joiner) = slot.joiner.take()
-                    && joiner != me.thread
-                {
-                    sched::wake(joiner);
-                }
+    for place in 0..MAX_USER_THREADS {
+        // One after the other, as there may be too many for a list on the stack.
+        let (other, joiner) = {
+            let mut threads = THREADS.lock();
+            let slot = &mut threads.slots[place];
+            if slot.tid == 0 || slot.pid != me.pid {
+                continue;
             }
+            (slot.thread, slot.joiner.take())
+        };
+        if let Some(joiner) = joiner.filter(|joiner| *joiner != me.thread) {
+            sched::wake(joiner);
         }
-    }
-    for t in others[..n_others].iter().flatten() {
-        sched::kill(*t);
+        if let Some(other) = other.filter(|other| *other != me.thread) {
+            sched::kill(other);
+        }
     }
     for _ in 0..200 {
         if sched::space_users(me.space) <= 1 {
@@ -917,7 +925,7 @@ pub fn thread_create(
     arg: usize,
     compat32: bool,
 ) -> Result<usize, isize> {
-    if !PROGRAM_AREA.contains(&entry) || stack_top <= PAGE_SIZE || stack_top > USER_END {
+    if !PROGRAM_AREA.contains(&entry) || stack_top <= PAGE_SIZE || stack_top > SPACE_END {
         return Err(errno::EINVAL);
     }
     let devices = {
@@ -1346,8 +1354,8 @@ pub fn allow_console(pid: u64) -> Result<(), isize> {
     Ok(())
 }
 
-pub fn may_use_console(me: Current) -> bool {
-    TABLE.lock().get(me.pid).is_some_and(|p| p.console)
+pub fn may_use_console(pid: u64) -> bool {
+    TABLE.lock().get(pid).is_some_and(|p| p.console)
 }
 
 /// Ends another program. Parts of the system cannot be ended.
@@ -1573,13 +1581,14 @@ pub fn map_device(me: Current, phys: u64, bytes: usize, access: Access) -> Resul
 /// it is mapped. Never freed, because the device may use it after the driver died.
 pub fn allocate_dma(me: Current) -> Result<(usize, usize), isize> {
     use DeviceKind::{
-        Ac97, Ahci, Atheros, AtherosFast, BoardUsb, CardReader, E100, E1000, Ehci, Hda, Igb, Ohci,
-        Pci, Pwm, RealtekReader, Rtl8139, Rtl8169, Uhci, Xhci,
+        Ac97, Ahci, Atheros, AtherosFast, BoardUsb, CardReader, E100, E1000, Ehci, Hda, Igb, Nvme,
+        Ohci, Pci, Pwm, RealtekReader, Rtl8139, Rtl8169, Uhci, Xhci,
     };
     let uses_memory = |device: &Device| {
         matches!(
             device.kind,
-            Ahci | Ac97
+            Ahci | Nvme
+                | Ac97
                 | Ehci
                 | Hda
                 | Ohci
@@ -1650,6 +1659,47 @@ pub fn with_unused_space(
     Some(taken)
 }
 
+/// A page in the swap file, and the process that it belongs to.
+pub struct Swapped {
+    pid: u64,
+    space: Space,
+    va: usize,
+    pub missing: Missing,
+}
+
+/// The next page in the swap file of the process in place `index` of the table, from `*from` on.
+/// Looks at `most_looks` pages and moves `from`. `None` if there is no process that has pages.
+pub fn next_swapped(index: usize, from: &mut usize, most_looks: usize) -> Option<Option<Swapped>> {
+    let table = TABLE.lock();
+    let process = &table.processes[index];
+    let space = process
+        .space
+        .filter(|_| process.pid != 0 && !process.exiting)?;
+    // SAFETY: a space is only destroyed when its process has another one or is `exiting`, and that
+    // needs the lock.
+    let found = unsafe { space.next_swapped(from, most_looks) };
+    Some(found.map(|(va, missing)| Swapped {
+        pid: process.pid,
+        space,
+        va,
+        missing,
+    }))
+}
+
+/// Gives `page` its `frame`, with its contents. Fails if it is not in the swap file any more.
+pub fn bring_back(page: &Swapped, frame: PhysAddr) -> Option<()> {
+    let mut table = TABLE.lock();
+    let process = table.get(page.pid)?;
+    if process.exiting || process.space != Some(page.space) {
+        return None;
+    }
+    // The space stays while the lock is held, as above.
+    page.space.fill(page.va, page.missing, frame)?;
+    process.pages += 1;
+    process.swapped = process.swapped.saturating_sub(1);
+    Some(())
+}
+
 /// Ends the ordinary program that has the most memory, and returns its process id. `None`
 /// while the last one is still ending, or if there is none.
 pub fn end_largest() -> Option<u64> {
@@ -1665,6 +1715,13 @@ pub fn end_largest() -> Option<u64> {
     let pid = largest.pid;
     end(&mut table, pid).ok()?;
     Some(pid)
+}
+
+/// Gives the calling process another name, with zeros behind it.
+pub fn rename(me: Current, name: [u8; PROCESS_NAME]) {
+    if let Some(process) = TABLE.lock().get(me.pid) {
+        process.name = name;
+    }
 }
 
 /// Counts a page that the calling process got, maybe back from the swap file.
@@ -1701,7 +1758,8 @@ fn is_changeable(start: usize, pages: usize) -> bool {
     };
     start.is_multiple_of(PAGE_SIZE)
         && pages != 0
-        && (within(VM_AREA) || sched::foreign().is_used() && within(PROGRAM_AREA))
+        && (within(VM_AREA)
+            || sched::foreign().is_used() && (within(PROGRAM_AREA) || within(WIDE_AREA)))
 }
 
 /// Reserves zeroed, writable pages at `start`, where nothing may be yet.
@@ -1716,23 +1774,13 @@ pub fn vm_map_at(me: Current, start: usize, pages: usize) -> Result<(), isize> {
     reserved.ok_or(errno::EBUSY)
 }
 
-/// Gives pages back. Holes are fine. Another thread could still reach the frames through the TLB of
-/// its CPU, so the program must have only one.
-pub fn vm_unmap(me: Current, start: usize, pages: usize) -> Result<(), isize> {
+/// Gives pages back, or with `keep` only what is in them: they are zeroed then. Holes are fine.
+pub fn vm_unmap(me: Current, start: usize, pages: usize, keep: bool) -> Result<(), isize> {
     if !is_changeable(start, pages) {
         return Err(errno::EINVAL);
     }
-    // Only this thread could start another one.
-    if THREADS
-        .lock()
-        .slots
-        .iter()
-        .any(|t| t.tid != 0 && t.pid == me.pid)
-    {
-        return Err(errno::EBUSY);
-    }
     let mut freed = 0;
-    me.space.unmap_all(start, pages, |frame| {
+    me.space.unmap_all(start, pages, keep, |frame| {
         pmm::free_frame(frame).expect("only frames of the program are in these areas");
         freed += 1;
     });
@@ -1743,18 +1791,19 @@ pub fn vm_unmap(me: Current, start: usize, pages: usize) -> Result<(), isize> {
 }
 
 /// Changes the access rights of pages from [`vm_allocate`]. Pages are never both writable and
-/// executable.
+/// executable; foreign programs may ask for ones that turn from one to the other.
 pub fn vm_protect(me: Current, start: usize, pages: usize, prot: usize) -> Result<(), isize> {
     let access = match prot {
         vm_prot::RO => Access::ReadOnly,
         vm_prot::RW => Access::ReadWrite,
         vm_prot::RX => Access::Execute,
+        vm_prot::RWX if sched::foreign().is_used() => Access::Turning,
         _ if prot & (vm_prot::WRITE | vm_prot::EXEC) == vm_prot::WRITE | vm_prot::EXEC => {
             return Err(errno::EPERM);
         }
         _ => return Err(errno::EINVAL),
     };
-    if !start.is_multiple_of(PAGE_SIZE) || pages == 0 || pages > MAX_VM_PAGES {
+    if !start.is_multiple_of(PAGE_SIZE) || pages == 0 {
         return Err(errno::EINVAL);
     }
     if !is_changeable(start, pages) {

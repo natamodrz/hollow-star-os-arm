@@ -108,7 +108,8 @@ pub const MSG_VFS_READ_FILE: u64 = 0x301;
 pub const MSG_VFS_WRITE_FILE: u64 = 0x302;
 pub const MSG_VFS_READDIR: u64 = 0x303;
 /// The reply has `size` and `is_dir`, and for `/proc/<pid>` the user number of the program in
-/// `offset`.
+/// `offset`. Of a file of 4 GiB or more `size` is `u32::MAX`; the Standard edition has the size of
+/// all files in `shm_id` too.
 pub const MSG_VFS_STAT: u64 = 0x304;
 pub const MSG_VFS_MKDIR: u64 = 0x305;
 pub const MSG_VFS_REMOVE: u64 = 0x306;
@@ -132,6 +133,13 @@ pub const MSG_VFS_CREATE: u64 = 0x382;
 /// Writes the `Shm` (`size` bytes) inside the file `path` from byte `offset` on, a multiple of
 /// 64 KiB. The file keeps its size. Standard edition.
 pub const MSG_VFS_WRITE_AT: u64 = 0x383;
+/// Writes the `Shm` (`size` bytes) into the file `path` from any byte `offset` on, which is at most
+/// the size of the file. The file grows if the data ends behind it, and may take more room than it
+/// needs until [`MSG_VFS_SHORTEN`], which also makes sure that a removable disk has everything.
+/// `EOPNOTSUPP` from servers of network drives that cannot do it. Standard edition.
+pub const MSG_VFS_MODIFY: u64 = 0x38D;
+/// Cuts the file `path` off behind `offset` bytes. A shorter one keeps its size. Standard edition.
+pub const MSG_VFS_SHORTEN: u64 = 0x38E;
 /// Makes an empty file system on the partition `path` (not `/system`, `/user` or `/boot`):
 /// `offset` is `PARTITION_FAT32` (`0x0C`) or `PARTITION_DELTAFS` (`0xDF`). With
 /// [`FORMAT_MBR`] or [`FORMAT_GPT`] added, the whole removable disk of the partition gets a new
@@ -154,6 +162,8 @@ pub const LOGIN_OUT: u64 = 0;
 pub const LOGIN_LOCK: u64 = 1;
 /// Logs out all accounts.
 pub const LOGIN_ALL_OUT: u64 = 2;
+/// Only checks the password of the account `path`, for programs of the system. Nobody is logged in.
+pub const LOGIN_CHECK: u64 = 3;
 /// Changes the account `path` for the account that is logged in: `offset` has the change in its
 /// low byte (1 add, 2 remove, 3 password, 4 kind) and bit 8 for an administrator; the `Shm` has
 /// the password, or the old and the new one separated by a zero byte. `EPERM` when only an
@@ -185,6 +195,63 @@ pub const MSG_VFS_SYNC: u64 = 0x38B;
 /// until the computer is restarted. `EBUSY` while one of them runs, `EPERM` for other accounts. The
 /// path is empty. Standard edition.
 pub const MSG_VFS_LINUX: u64 = 0x38C;
+/// Changes of files for `inotify` (Standard edition). `offset` has the place of a counter of
+/// [`COUNTER_NOTIFY`] in its lowest 8 bits, one of `WATCH_OPEN` to `WATCH_END` in the next 8, and in
+/// its upper half a value. The path is empty except for `WATCH_ADD`.
+pub const MSG_VFS_WATCH: u64 = 0x38F;
+/// The counter is new. The value is its serial number.
+pub const WATCH_OPEN: u64 = 0;
+/// Watches the path; the value has the events and other bits of `inotify_add_watch`. Reply: `offset` =
+/// number of the watch.
+pub const WATCH_ADD: u64 = 1;
+/// Ends the watch whose number is the value.
+pub const WATCH_REMOVE: u64 = 2;
+/// Reads events (`struct inotify_event`) to the `Shm`, which has room for `size` bytes. Reply: `size` =
+/// bytes, 0 if there are no events.
+pub const WATCH_READ: u64 = 3;
+/// Reply: `size` = how many bytes could be read.
+pub const WATCH_SIZE: u64 = 4;
+/// Nobody has the counter any more.
+pub const WATCH_END: u64 = 5;
+/// As [`WATCH_ADD`], for a path on a network drive that the program has found there. The value has
+/// [`WATCH_IS_DIR`] too if it is a folder.
+pub const WATCH_ADD_FAR: u64 = 6;
+/// The value has what the program did with the file: [`WATCH_OPENED`], [`WATCH_ACCESS`],
+/// [`WATCH_CLOSE_READ`], [`WATCH_CLOSE_WRITE`], and [`WATCH_IS_DIR`]. Programs in C say this for files
+/// whose replies had [`VFS_WATCHED`]. `svc.netfs` says all changes this way, with paths that start
+/// with [`WATCH_FAR`].
+pub const WATCH_HAPPENED: u64 = 7;
+/// Only for `svc.netfs`: the path is now the one in the `Shm` (`size` bytes). The value has 1 for a
+/// folder and 2 if there was another file before.
+pub const WATCH_MOVED: u64 = 8;
+/// Only for `svc.netfs`. Reply: `offset` = what somebody wants to know about the path, 0 for nothing.
+pub const WATCH_LOOK: u64 = 9;
+/// Paths of network drives between `svc.netfs` and `svc.vfs`: `net:<user>/<drive>/<path>`, as every
+/// account has drives of its own.
+pub const WATCH_FAR: &str = "net:";
+/// Events and other bits, as those of `inotify` on Linux.
+pub const WATCH_ACCESS: u32 = 0x1;
+pub const WATCH_MODIFY: u32 = 0x2;
+pub const WATCH_CLOSE_WRITE: u32 = 0x8;
+/// `IN_CLOSE_NOWRITE`.
+pub const WATCH_CLOSE_READ: u32 = 0x10;
+/// `IN_OPEN`.
+pub const WATCH_OPENED: u32 = 0x20;
+pub const WATCH_MOVED_FROM: u32 = 0x40;
+pub const WATCH_MOVED_TO: u32 = 0x80;
+pub const WATCH_CREATE: u32 = 0x100;
+pub const WATCH_DELETE: u32 = 0x200;
+pub const WATCH_DELETE_SELF: u32 = 0x400;
+pub const WATCH_MOVE_SELF: u32 = 0x800;
+/// All that a program can ask for. `IN_ATTRIB` (4) never comes.
+pub const WATCH_EVENTS: u32 = 0xFFF;
+pub const WATCH_OVERFLOW: u32 = 0x4000;
+pub const WATCH_IGNORED: u32 = 0x8000;
+pub const WATCH_ONLY_DIR: u32 = 0x0100_0000;
+pub const WATCH_MASK_CREATE: u32 = 0x1000_0000;
+pub const WATCH_MASK_ADD: u32 = 0x2000_0000;
+pub const WATCH_IS_DIR: u32 = 0x4000_0000;
+pub const WATCH_ONE_SHOT: u32 = 0x8000_0000;
 /// Creates or replaces a file with the data.
 pub const BATCH_WRITE: u32 = 1;
 /// Creates a folder unless it exists.
@@ -248,6 +315,8 @@ pub const FB_FLIP: u8 = 8;
 pub const FB_FLIP_COPY: u8 = 9;
 /// The same, plus the Haswell 3D Render Command Streamer (`RCS0`) is active and verified.
 pub const FB_FLIP_3D: u8 = 10;
+/// `drv-fb` is forwarding display presentation to an external `svc.gpu` driver (Standard edition).
+pub const FB_EXTERNAL_GPU: u8 = 11;
 /// Bit 0 of `FbPacket::_pad[0]` in `MSG_FB_PRESENT` (Standard edition only): more areas of the same
 /// picture follow.
 pub const FB_MORE: u8 = 1;
@@ -386,6 +455,8 @@ impl<'a> GuardianRequest<'a> {
 pub const SVC_PIPE: &str = "svc.pipe";
 /// New pipe with one reader and one writer. Reply: `flags` = its number, or a negative error.
 /// Requests below name the pipe in `flags`; replies give a count or a negative error in `flags`.
+/// With `data[0]` = [`PIPE_PACKETS`] everything written at once is one message, which is also read
+/// alone; what the reader has no room for is lost (`EMSGSIZE` if it is longer than the pipe).
 pub const MSG_PIPE_CREATE: u64 = 0x7A0;
 /// Writes the `len` bytes of `data`. Waits while the pipe is full; `-32` (EPIPE) without readers.
 pub const MSG_PIPE_WRITE: u64 = 0x7A1;
@@ -415,6 +486,7 @@ pub const MSG_PIPE_ACCEPT: u64 = 0x7A8;
 /// Writes what fits of the `len` bytes in shared memory ([`PipeBlock`]), at least one, and passes
 /// on the descriptors that the `extra` bytes after them describe. The pipe then has their uses.
 /// With `shm` = 0 the bytes follow the block in `data`, at most [`PIPE_INLINE`], without descriptors.
+/// Up to [`PIPE_WHOLE`] bytes are written in one piece: they wait until there is room for all.
 pub const MSG_PIPE_SEND: u64 = 0x7A9;
 /// Reads at most `len` bytes into shared memory ([`PipeBlock`]), and after them (at `len`) at most
 /// `extra` bytes about descriptors. Reply: `data` = length of that text (`u32`). With `shm` = 0 the
@@ -430,10 +502,18 @@ pub const MSG_PIPE_POLL: u64 = 0x7AB;
 /// Ends the pipe `flags` for all its users: the rest can be read, and nothing more written.
 pub const MSG_PIPE_END: u64 = 0x7AC;
 /// Who writes to the pipe `flags`: `data` = process and user number (`u32` each) from the time
-/// when it was connected.
+/// when it was connected, and [`PIPE_PACKETS`] in one byte if it keeps messages apart.
 pub const MSG_PIPE_PEER: u64 = 0x7AD;
 /// Most bytes in [`MSG_PIPE_SEND`] and [`MSG_PIPE_RECEIVE`] without shared memory.
 pub const PIPE_INLINE: usize = IPC_MAX_DATA - PipeBlock::SIZE;
+/// So many bytes, or fewer, never mix with those of other writers (`PIPE_BUF`). A pipe is ready for
+/// writing when it has room for them.
+pub const PIPE_WHOLE: usize = 4096;
+/// What a pipe holds, and so the most bytes that one request can move.
+pub const PIPE_SIZE: usize = 64 * 1024;
+/// The last bytes of shared memory that its program uses for many requests: this, and the number of
+/// the process (`u32`). `svc.pipe` keeps it mapped for a while, and only for that process.
+pub const PIPE_KEPT: [u8; 12] = *b"\x9Dkept\xE3pipe\x7A\x01";
 pub const PIPE_POLL_ENTRY: usize = 5;
 pub const PIPE_POLL_MOST: usize = (IPC_MAX_DATA - 4) / PIPE_POLL_ENTRY;
 pub const PIPE_POLL_MS: u32 = 1000;
@@ -445,6 +525,11 @@ pub const PIPE_NOW: u32 = 1;
 pub const PIPE_PEEK: u32 = 2;
 /// `mode` of [`MSG_PIPE_BIND`]: another socket with this name loses it.
 pub const PIPE_REPLACE: u32 = 4;
+/// The sender or reader had no memory for the whole message, so it wants none of one with borders
+/// (`ENOMEM`).
+pub const PIPE_PART: u32 = 8;
+/// For [`MSG_PIPE_CREATE`]: `SOCK_SEQPACKET` and `SOCK_DGRAM`.
+pub const PIPE_PACKETS: u8 = 1;
 
 /// Memory that programs share (`memfd_create`, `shm_open`): numbers with this bit.
 /// `MSG_PIPE_SHARE`, `MSG_PIPE_CLOSE`, `MSG_PIPE_SEND` and `MSG_PIPE_RECEIVE` work on it too, the
@@ -452,6 +537,8 @@ pub const PIPE_REPLACE: u32 = 4;
 pub const PIPE_MEMORY: u32 = 0x4000;
 /// `eventfd` and `timerfd`: numbers with this bit.
 pub const PIPE_COUNTER: u32 = 0x2000;
+/// In the number of a counter of [`COUNTER_NOTIFY`].
+pub const PIPE_NOTIFY: u32 = 0x1000;
 /// New memory without bytes, or that with a name: `data` = [`MEMORY_CREATE`] and the others
 /// (`u32`), then the name, which belongs to an account. Reply: `flags` = its number.
 pub const MSG_MEMORY_OPEN: u64 = 0x7AE;
@@ -462,7 +549,7 @@ pub const MSG_MEMORY_UNLINK: u64 = 0x7AF;
 pub const MSG_MEMORY_MAP: u64 = 0x7B0;
 pub const MSG_MEMORY_UNMAP: u64 = 0x7B1;
 /// Size of the memory `flags`, after changing it to the `u64` in `data` if there is one. Reply:
-/// `data` = size (`u64`).
+/// `data` = size (`u64`) and how often it is mapped (`u32`).
 pub const MSG_MEMORY_SIZE: u64 = 0x7B2;
 /// Moves the place in the memory as `lseek`: `data` = whence (`u32`), offset (`i64`). Reply:
 /// `data` = place (`u64`).
@@ -480,6 +567,9 @@ pub const MSG_COUNTER_TIMER: u64 = 0x7B6;
 pub const MSG_COUNTER_TAKE: u64 = 0x7B7;
 /// Adds to a counter: `data` = `u64`, then `mode` as above for when it is full.
 pub const MSG_COUNTER_ADD: u64 = 0x7B8;
+/// The file server has events for the counter `flags` of [`COUNTER_NOTIFY`] with the serial number in
+/// `data` (`u32`). There is no reply.
+pub const MSG_COUNTER_TELL: u64 = 0x7BB;
 /// The process `data[1..5]` (`u32`) has one end of the caller from now on: `flags` and `data[0]` as
 /// in [`MSG_PIPE_CLOSE`]. After starting a program with it, so that its ends close when it is
 /// killed.
@@ -505,6 +595,38 @@ pub const MEMORY_SEALABLE: u32 = 8;
 pub const COUNTER_EVENT: u32 = 0;
 pub const COUNTER_SEMAPHORE: u32 = 1;
 pub const COUNTER_TIMER: u32 = 2;
+/// Of `inotify`: only [`MSG_COUNTER_TELL`] sets it. Its number has [`PIPE_NOTIFY`] too, and the reply to
+/// [`MSG_COUNTER_NEW`] has its serial number in `data` (`u32`).
+pub const COUNTER_NOTIFY: u32 = 3;
+
+/// Semaphores and message queues of System V in `svc.pipe` (Standard edition). Errors are in `flags` of
+/// all replies. Finds or makes one: `data` = [`SYSV_SEMAPHORES`] or [`SYSV_QUEUE`], key, how many
+/// semaphores, flags and mode as for `semget`, and seconds since 1970 (`u32` each). Reply: `flags` =
+/// its number.
+pub const MSG_SYSV_GET: u64 = 0x7BC;
+/// `semop` on the set `flags`: `data` = when to stop waiting (ms since the start of the system, `u64`,
+/// `u64::MAX`: never), seconds since 1970, a number for [`MSG_SYSV_CANCEL`] (`u32` each), how many steps
+/// (`u8`), then for each `struct sembuf` ([`SYSV_ENTRY`] bytes).
+pub const MSG_SYSV_OPERATE: u64 = 0x7BD;
+/// `semctl` or `msgctl` on `flags`: `data` = kind and command (`u8` each), the semaphore or a mode
+/// (`u16`), a value, seconds since 1970 (`u32` each), then up to [`SYSV_VALUES`] values (`u16`).
+pub const MSG_SYSV_CONTROL: u64 = 0x7BE;
+/// `msgsnd` to the queue `flags`: `data` = [`PipeBlock`] (`mode` = flags), type (`i64`), a number for
+/// [`MSG_SYSV_CANCEL`], seconds since 1970 (`u32` each), then the message if there is no `Shm`.
+pub const MSG_SYSV_SEND: u64 = 0x7BF;
+/// `msgrcv`, with the same `data`. Reply: `flags` = length, `data` = type (`i64`), then the message
+/// if there is no `Shm`; `EMSGSIZE` if it is too long for that.
+pub const MSG_SYSV_RECEIVE: u64 = 0x7C8;
+/// The program no longer waits for its request with the number in `data` (`u32`).
+pub const MSG_SYSV_CANCEL: u64 = 0x7C9;
+pub const SYSV_SEMAPHORES: u32 = 0;
+pub const SYSV_QUEUE: u32 = 1;
+pub const SYSV_ENTRY: usize = 6;
+/// Most steps of one `semop`.
+pub const SYSV_OPERATIONS: usize = (IPC_MAX_DATA - 17) / SYSV_ENTRY;
+pub const SYSV_VALUES: usize = (IPC_MAX_DATA - 12) / 2;
+/// Where a short message begins in `data`.
+pub const SYSV_DATA: usize = 36;
 
 /// The start of `data` in requests of `svc.pipe` with shared memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -800,6 +922,23 @@ pub const DESKTOP_GRAPHICS_HOST: u64 = 1;
 /// value, `key_ch` the number of the window. For [`POINTER_LOOK_IMAGE`], `shm_id` has 64x64 pixels
 /// `0xAARRGGBB`, multiplied by their alpha, and `width`, `height` is the place that clicks.
 pub const MSG_DESKTOP_POINTER: u64 = 0x789;
+/// The icon of a program (Standard edition). `width` is its side length, at most [`ICON_SIZE`], and
+/// `shm_id` has that many rows of pixels `0xAARRGGBB`, which are not multiplied by their alpha.
+/// `arg` is an `ICON_OF_*` value.
+pub const MSG_DESKTOP_ICON: u64 = 0x78A;
+/// Minimizes window `key_ch` of the caller (Standard edition).
+pub const MSG_DESKTOP_MINIMIZE: u64 = 0x78B;
+/// Of the window `key_ch`. `text` is the name of its program, such as the `app_id` of Wayland, with
+/// another one in a second line if there is one. Without `shm_id` the desktop looks for an icon by
+/// the name.
+pub const ICON_OF_WINDOW: u64 = 0;
+/// Of an installed program: `app:<name>` for a bundle, or `linux:<name>` for a `.desktop` file, with
+/// the class of its windows in a second line if it has another name. Only accepted from the program
+/// that the desktop has started for that.
+pub const ICON_OF_PROGRAM: u64 = 1;
+pub const ICON_SIZE: usize = 64;
+/// Smaller ones would look coarse.
+pub const ICON_LEAST: usize = 24;
 pub const POINTER_LOOK_ARROW: u64 = 0;
 pub const POINTER_LOOK_TEXT: u64 = 1;
 pub const POINTER_LOOK_HAND: u64 = 2;
@@ -845,6 +984,9 @@ pub const DESKTOP_POLL_RAW: u32 = 32;
 /// `height` is a window whose picture from [`DESKTOP_PRESENT_LATER`] is on the screen now; it may come
 /// with an event, or alone ([`KeyCode::None`]).
 pub const DESKTOP_POLL_ALL: u32 = 64;
+/// `flags` value for [`MSG_DESKTOP_POLL_KEY`]: deliver [`KeyCode::Media`], also in the background
+/// (Standard edition).
+pub const DESKTOP_POLL_MEDIA: u32 = 128;
 /// `flags` value for [`MSG_DESKTOP_PRESENT`]: answer at once. [`DESKTOP_POLL_ALL`] tells when the
 /// picture is on the screen (Standard edition).
 pub const DESKTOP_PRESENT_LATER: u32 = 1;
@@ -884,6 +1026,10 @@ pub const DESKTOP_LINUX: u32 = 128;
 /// until it closes. `arg` = user number of the account that shall answer; `EACCES` if it does not use
 /// the computer now or has locked it.
 pub const DESKTOP_GUARDIAN: u32 = 256;
+/// [`MSG_DESKTOP_CONNECT`] flag (Standard edition): pixels are premultiplied `0xAARRGGBB` and
+/// alpha-blended onto the desktop behind the window. Borderless alpha windows draw their own
+/// shadow instead of the compositor's rectangular drop shadow.
+pub const DESKTOP_ALPHA: u32 = 512;
 /// Bits of `flags` for [`MSG_DESKTOP_CONNECT`] from here on: the width in pixels of a panel at the
 /// left edge of the window that the desktop may show as glass in a theme of glass, where its
 /// pixels have the color of panels (Standard edition).
@@ -923,7 +1069,9 @@ pub const MSG_SOUND_PLAY: u64 = 0xB01;
 /// The settings of [`SVC_SOUNDS`] have changed. No reply.
 pub const MSG_SOUND_SETTINGS: u64 = 0xB02;
 
-/// Any request to [`SVC_CLOCK`]. The reply is a [`ClockPacket`], or empty without a clock.
+/// Any request to [`SVC_CLOCK`]. The reply is a [`ClockPacket`], or empty without a clock. Its
+/// `flags` are the milliseconds since that second began, as far as they are known, else 0 (Standard
+/// edition): the time in all programs then moves on evenly.
 pub const MSG_CLOCK_READ: u64 = 0xA01;
 /// Sets the clock to the [`ClockPacket`] in the message (Standard edition). If bit 0 of `flags` is
 /// set, the time comes from NTP and the driver remembers when it was synchronized.
@@ -969,6 +1117,9 @@ pub const VFS_LONG_PATH: usize = 256;
 /// Bit of `VfsPacket::flags` in `MSG_VFS_WRITE_AT` (Standard edition): the answer comes before the
 /// data is safe from a power failure, which is faster.
 pub const VFS_WRITE_SOON: u8 = 1;
+/// Bit of `VfsPacket::flags` in replies about a file (Standard edition): somebody wants to know when
+/// it is opened, read or closed ([`WATCH_HAPPENED`]).
+pub const VFS_WATCHED: u8 = 4;
 /// Bit of `VfsPacket::flags` (Standard edition): the path has more than [`VFS_MAX_PATH`] bytes and
 /// is in shared memory. `VfsPacket::path` starts with the number of that memory (`u64`).
 pub const VFS_PATH_IN_MEMORY: u8 = 2;
@@ -1148,20 +1299,37 @@ pub enum SyscallId {
     /// That one says in `arg2` how the last job went (`0` = good), waits, and writes the next job to
     /// `arg3` as `[u32; 4]`: [`SWAP_READ`] or [`SWAP_WRITE`], first page in the file, number of pages
     /// and `0`. The pages are at `arg1`, which has room for [`SWAP_PAGES`].
+    ///
+    /// With `0` pages in [`SWAP_START`] there is no file, and the program only waits. With
+    /// [`SWAP_CHANGE`] the system user has all pages brought back to memory. `SWAP_NEXT` then fails
+    /// with `EAGAIN`, and the program shall start again with the size that is wanted now; the caller
+    /// waits for that. `ENOMEM` and no change if there is not enough memory.
     Swap = 126,
     /// For a program that runs code made for another system, such as Linux (Standard edition).
     /// `arg0` = [`FOREIGN_HANDLER`]: system calls from outside the addresses `arg2..arg3` start the
     /// code at `arg1` (inside them, `0` = none), with the address of a [`signal::Frame`] as the first
     /// argument (`edx` on `x86`). `SignalReturn` goes back to the foreign code with the registers in
-    /// it. [`FOREIGN_THREAD_POINTER`]: base of `fs` of the calling thread (`x86_64`).
+    /// it. [`FOREIGN_THREAD_POINTER`]: base of `fs`, or of `gs` with `arg2` = `1`, of the calling thread
+    /// (`x86_64`).
     /// [`FOREIGN_MAP`]: zeroed, writable memory at address `arg1`, `arg2` pages, where nothing is.
-    /// [`FOREIGN_UNMAP`]: gives such memory back, also that of `VmAllocate`; not with several threads.
+    /// On `x86_64` that may also be from 4 GiB to the end of the user half, for as many pages as wished.
+    /// [`FOREIGN_UNMAP`]: gives such memory back, also that of `VmAllocate`.
+    /// With `arg3` = `1` only what is in it: the pages are zeroed and keep their rights.
     /// [`FOREIGN_WAIT`]: sleeps if the `u32` at `arg1` is `arg2`, until a thread of the process wakes
     /// it or for `arg3` milliseconds (`usize::MAX` = no limit). `EAGAIN` for another value, `ETIMEDOUT`.
     /// [`FOREIGN_WAKE`]: wakes at most `arg2` threads that wait at `arg1` and returns how many.
     /// [`FOREIGN_SWITCH`]: `arg1` = `1` allows [`FOREIGN_HANDLER`], which is `EPERM` when the computer
     /// starts, `0` forbids it (`EBUSY` while a program uses it). Only the system may do that, but any
     /// program may ask with another number. Returns `1` if it is allowed.
+    /// [`FOREIGN_AREA`]: the next memory of the program from address `arg1` on: writes its start, its
+    /// end and its rights ([`vm_prot`]) as three `u64` to `arg2`. Returns `0` if there is none.
+    /// [`FOREIGN_CLOCK`]: writes the address of the uptime in milliseconds (`u64`) to `arg1`. The kernel
+    /// changes it with every tick, and all programs can read it, on `x86_64` only (else `ENOSYS`).
+    /// [`FOREIGN_NAME`]: the name of the process is [`FOREIGN_PREFIX`] and the `arg2` bytes at `arg1`
+    /// from now on, as far as they fit. `EPERM` for a thread without a handler.
+    /// [`FOREIGN_STACK`]: the memory `arg1..arg2` is the stack for the handler of the calling thread
+    /// (`0, 0` = the handler uses the stack of the foreign code). A call from code that is on that
+    /// stack already goes on below it.
     Foreign = 127,
     /// Starts a program with the rights of the system as a child of another process (Standard
     /// edition): `arg0` points to a [`SpawnRequest`], `arg1` = the parent. Only for the process that
@@ -1175,6 +1343,10 @@ pub enum SyscallId {
     /// from now on (Standard edition). They pass it on to all of theirs. Only processes of the
     /// system (user `0`) may call it; others get `EPERM`.
     SetChildApp = 130,
+    /// PCI device control for Ring-3 `.dkex` drivers (Standard edition): `arg0 = ptr to PciRequest`.
+    /// Supports querying 32/64-bit BARs, mapping MMIO/VRAM with UC or PAT Write-Combining, safe
+    /// config-space access, and enabling PCI MSI interrupts for the caller's own assigned device.
+    PciControl = 131,
 }
 
 impl SyscallId {
@@ -1252,6 +1424,7 @@ impl SyscallId {
             128 => Some(Self::SpawnFor),
             129 => Some(Self::ProcessApp),
             130 => Some(Self::SetChildApp),
+            131 => Some(Self::PciControl),
             _ => None,
         }
     }
@@ -1260,6 +1433,7 @@ impl SyscallId {
 pub const SWAP_INFO: usize = 0;
 pub const SWAP_START: usize = 1;
 pub const SWAP_NEXT: usize = 2;
+pub const SWAP_CHANGE: usize = 3;
 /// Jobs of [`SyscallId::Swap`]: read one page from the file, or write pages to it.
 pub const SWAP_READ: u32 = 1;
 pub const SWAP_WRITE: u32 = 2;
@@ -1273,6 +1447,12 @@ pub const FOREIGN_UNMAP: usize = 3;
 pub const FOREIGN_WAIT: usize = 4;
 pub const FOREIGN_WAKE: usize = 5;
 pub const FOREIGN_SWITCH: usize = 6;
+pub const FOREIGN_AREA: usize = 7;
+pub const FOREIGN_CLOCK: usize = 8;
+pub const FOREIGN_NAME: usize = 9;
+pub const FOREIGN_STACK: usize = 10;
+/// Names of processes with foreign programs begin with it, so they cannot look like ours.
+pub const FOREIGN_PREFIX: &str = "linux-";
 
 /// Page protection bitflags for [`SyscallId::VmProtect`] (W^X enforced: WRITE | EXEC is invalid).
 pub mod vm_prot {
@@ -1282,6 +1462,9 @@ pub mod vm_prot {
     pub const RO: usize = READ;
     pub const RW: usize = READ | WRITE;
     pub const RX: usize = READ | EXEC;
+    /// Only for foreign programs ([`super::SyscallId::Foreign`]): the pages are writable until they are
+    /// executed, and executable until they are written, but never both at the same time.
+    pub const RWX: usize = RW | EXEC;
 }
 
 /// Negative POSIX-aligned error codes returned by syscalls.
@@ -1404,6 +1587,46 @@ pub struct PciDeviceInfo {
     pub _pad: [u8; 3],
 }
 
+/// Operations for [`SyscallId::PciControl`] (Standard edition).
+pub const PCI_OP_BAR_INFO: u32 = 1;
+pub const PCI_OP_MAP_BAR: u32 = 2;
+pub const PCI_OP_CFG_READ: u32 = 3;
+pub const PCI_OP_CFG_WRITE: u32 = 4;
+pub const PCI_OP_ENABLE_MSI: u32 = 5;
+
+/// Flags returned in [`PciRequest::flags`] by [`PCI_OP_BAR_INFO`].
+pub const PCI_BAR_IO: u32 = 1;
+pub const PCI_BAR_64: u32 = 2;
+pub const PCI_BAR_PREFETCH: u32 = 4;
+
+/// Flags passed in [`PciRequest::flags`] to [`PCI_OP_MAP_BAR`].
+/// Maps the BAR region with PAT Write-Combining (`Access::Screen`) for fast VRAM writes.
+pub const PCI_MAP_WC: u32 = 1;
+
+/// Request/reply packet for [`SyscallId::PciControl`] (Standard edition).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PciRequest {
+    /// One of `PCI_OP_*`.
+    pub op: u32,
+    /// Index among the caller's assigned PCI devices (usually `0`).
+    pub device_index: u32,
+    /// BAR index (`0..=5`) for `BAR_INFO`/`MAP_BAR`, or 4-byte aligned config offset for `CFG_*`.
+    pub bar_or_offset: u32,
+    /// `PCI_MAP_*` on input for `MAP_BAR`, `PCI_BAR_*` on output for `BAR_INFO`.
+    pub flags: u32,
+    /// Input/output argument 0:
+    /// - `BAR_INFO`: out = physical base address
+    /// - `MAP_BAR`: in = byte offset within BAR, out = mapped virtual address
+    /// - `CFG_READ`: out = 32-bit value; `CFG_WRITE`: in = 32-bit value
+    /// - `ENABLE_MSI`: in = target IPC port id, out = allocated MSI IRQ number (`16..24`)
+    pub arg0: u64,
+    /// Input/output argument 1:
+    /// - `BAR_INFO`: out = BAR size in bytes
+    /// - `MAP_BAR`: in = bytes to map (`0` = full BAR up to kernel limit)
+    pub arg1: u64,
+}
+
 /// Request of [`SyscallId::KernelConsole`]. What is read comes back in `value`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1441,6 +1664,9 @@ pub mod kernel_console {
     pub const END_PROCESS: u32 = 11;
     /// Stops the system with the crash screen.
     pub const CRASH: u32 = 12;
+    /// Whether process `place` was let in (`value` 1) or not (0). Any program of the system may ask,
+    /// for example a driver that others ask for sectors of a disk.
+    pub const IS_ALLOWED: u32 = 13;
 }
 
 /// Exit code of a process ended with [`SyscallId::ProcessKill`].
@@ -1551,6 +1777,8 @@ pub const DISK_IDE: u32 = 1;
 pub const DISK_AHCI: u32 = 2;
 /// [`SdMmioInfo::kind`]: disk image in memory.
 pub const DISK_RAM: u32 = 3;
+/// [`SdMmioInfo::kind`]: NVM Express PCIe SSD controller (`drv-ata`, Standard edition).
+pub const DISK_NVME: u32 = 4;
 pub use sd::{SD_INFO_CARD, SD_INFO_DISC};
 
 /// System hardware, memory, and wireless capability snapshot (`GetSysCaps`).
@@ -1730,6 +1958,8 @@ pub const NET_USB: u32 = 20;
 pub const AUDIO_PWM: u32 = 21;
 /// Copies samples to [`AUDIO_PWM`]. `irq_num` is where it sees memory, as for [`USB_BOARD`].
 pub const AUDIO_DMA: u32 = 22;
+/// Intel LPSS Synopsys DesignWare I2C controller (`drv-usb` I2C-HID, Standard edition).
+pub const I2C_DW: u32 = 24;
 
 /// Audio controller MMIO capability returned to `drv-audio`.
 #[repr(C)]
@@ -1859,6 +2089,14 @@ pub enum KeyCode {
     Presented = 83,
     /// Ctrl+Alt+Del. The desktop keeps it and shows a menu. Standard edition.
     CtrlAltDel = 84,
+    /// A key for the brightness of the screen. From `svc.kbd`: `ch` =
+    /// [`power::BRIGHTNESS_DOWN`] or [`power::BRIGHTNESS_UP`]. Programs in the system tray get it
+    /// after every change, with the new brightness in percent. Standard edition.
+    Brightness = 85,
+    /// A key to control music (`ch` = [`MEDIA_PLAY`], [`MEDIA_STOP`], [`MEDIA_NEXT`] or
+    /// [`MEDIA_PREVIOUS`]). Only for a window that polls with [`DESKTOP_POLL_MEDIA`], also if
+    /// another one has the keyboard. Standard edition.
+    Media = 86,
 }
 
 /// `ch` of [`KeyCode::Volume`]. Standard edition.
@@ -1867,6 +2105,15 @@ pub const VOLUME_MUTE: u8 = 0;
 pub const VOLUME_DOWN: u8 = 1;
 /// `ch` of [`KeyCode::Volume`]. Standard edition.
 pub const VOLUME_UP: u8 = 2;
+
+/// `ch` of [`KeyCode::Media`]: plays or pauses. Standard edition.
+pub const MEDIA_PLAY: u8 = 0;
+/// `ch` of [`KeyCode::Media`]. Standard edition.
+pub const MEDIA_STOP: u8 = 1;
+/// `ch` of [`KeyCode::Media`]. Standard edition.
+pub const MEDIA_NEXT: u8 = 2;
+/// `ch` of [`KeyCode::Media`]. Standard edition.
+pub const MEDIA_PREVIOUS: u8 = 3;
 
 /// [`DesktopPacket::arg`] in the answer to `MSG_DESKTOP_PRESENT` if a window hides the changed part
 /// of the desktop. Standard edition.
@@ -1926,6 +2173,8 @@ impl KeyCode {
             82 => Self::PointerLeave,
             83 => Self::Presented,
             84 => Self::CtrlAltDel,
+            85 => Self::Brightness,
+            86 => Self::Media,
             _ => Self::None,
         }
     }
@@ -2960,10 +3209,10 @@ mod tests {
             assert_eq!(KeyCode::from_u8(raw) as u8, raw);
         }
         assert_eq!(KeyCode::from_u8(28), KeyCode::None);
-        for raw in 64..=84 {
+        for raw in 64..=86 {
             assert_eq!(KeyCode::from_u8(raw) as u8, raw);
         }
-        assert_eq!(KeyCode::from_u8(85), KeyCode::None);
+        assert_eq!(KeyCode::from_u8(87), KeyCode::None);
     }
 
     #[test]
@@ -2977,6 +3226,78 @@ mod tests {
         let dmsg = pack_msg(MSG_DESKTOP_LAUNCH, &dp);
         let ddec: DesktopPacket = unpack_msg(&dmsg).expect("unpack DesktopPacket");
         assert_eq!(ddec.text_str(), "Terminal.hsapp");
+
+        let mut adapter = gpu::GpuAdapterPacket {
+            vendor_id: 0x10DE,
+            device_id: 0x1C03,
+            vram_mib: 6144,
+            caps: gpu::GPU_CAP_MODES | gpu::GPU_CAP_VSYNC | gpu::GPU_CAP_TELEMETRY,
+            ..Default::default()
+        };
+        adapter.set_driver("nouveau");
+        adapter.set_name("NVIDIA GeForce GTX 1060");
+        let amsg = pack_msg(gpu::MSG_GPU_ADAPTER, &adapter);
+        let adec: gpu::GpuAdapterPacket = unpack_msg(&amsg).expect("unpack GpuAdapterPacket");
+        assert_eq!(adec.driver_str(), "nouveau");
+        assert_eq!(adec.name_str(), "NVIDIA GeForce GTX 1060");
+        assert_eq!(adec.vram_mib, 6144);
+
+        let telem = gpu::GpuTelemetryPacket {
+            gpu_busy_permille: 425,
+            temp_c: 62,
+            vram_used_mib: 512,
+            vram_total_mib: 6144,
+            core_mhz: 1506,
+            mem_mhz: 4004,
+            fan_rpm: 1200,
+            fan_percent: 35,
+            power_profile: gpu::GPU_POWER_BALANCED,
+            power_mw: 45_000,
+            flags: gpu::GPU_TELEM_VRAM | gpu::GPU_TELEM_TEMP | gpu::GPU_TELEM_CLOCKS,
+            status: 0,
+        };
+        let tmsg = pack_msg(gpu::MSG_GPU_TELEMETRY, &telem);
+        let tdec: gpu::GpuTelemetryPacket = unpack_msg(&tmsg).expect("unpack GpuTelemetryPacket");
+        assert_eq!(tdec, telem);
+
+        let ctx = gpu::GpuContextPacket {
+            ctx_id: 7,
+            shm_id: 42,
+            flags: gpu::GPU_CTX_HOST3D | gpu::GPU_CTX_COMPUTE,
+            features: host_3d::SHADERS | host_3d::COMPUTE,
+            status: 0,
+        };
+        let cmsg = pack_msg(gpu::MSG_GPU_CTX_CREATE, &ctx);
+        let cdec: gpu::GpuContextPacket = unpack_msg(&cmsg).expect("unpack GpuContextPacket");
+        assert_eq!(cdec, ctx);
+
+        let sub = gpu::GpuSubmitPacket {
+            ctx_id: 7,
+            cmd_shm_id: 99,
+            cmd_offset: 64,
+            cmd_bytes: 512,
+            target_shm_id: 100,
+            flags: gpu::GPU_SUBMIT_SYNC,
+            fence_id: 1234,
+            status: 0,
+        };
+        let smsg = pack_msg(gpu::MSG_GPU_SUBMIT, &sub);
+        let sdec: gpu::GpuSubmitPacket = unpack_msg(&smsg).expect("unpack GpuSubmitPacket");
+        assert_eq!(sdec, sub);
+
+        let bo = gpu::GpuBoPacket {
+            op: gpu::GPU_BO_IMPORT_SHM,
+            usage: gpu::GPU_BO_VERTEX | gpu::GPU_BO_COMPUTE,
+            _pad: 0,
+            ctx_id: 7,
+            handle: 3,
+            shm_id: 99,
+            size: 65536,
+            status: 0,
+        };
+        let bmsg = pack_msg(gpu::MSG_GPU_BO, &bo);
+        let bdec: gpu::GpuBoPacket = unpack_msg(&bmsg).expect("unpack GpuBoPacket");
+        assert_eq!(bdec, bo);
     }
 
     #[test]

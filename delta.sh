@@ -17,7 +17,7 @@ SMOKE_CPUS="${SMOKE_CPUS:-4}"                # CPUs emulated by the smoke test
 SMOKE_CPU_MODEL="${SMOKE_CPU_MODEL:-}"      # QEMU -cpu value (e.g. n270), empty = default
 SMOKE_MEM="${SMOKE_MEM:-}"                  # RAM size, empty = per-arch default
 EXPECT_MARKER="${EXPECT_MARKER:-Milestone M5 OK ($SMOKE_CPUS CPUs)}"
-HOST_TEST_PKGS="${HOST_TEST_PKGS:-hal-core board-pc sched-core ipc-core swap-core elf-core delta-abi netstack libdelta-ui libneutron libaml libmedia libvector libgma libgl libvulkan libtouch libunpack vfs-core netdrive libcrypto guardian-core compat-arm64}"
+HOST_TEST_PKGS="${HOST_TEST_PKGS:-hal-core board-pc sched-core ipc-core swap-core elf-core delta-abi netstack slots libdelta-ui libneutron libaml libmedia libvector libgma libgl libvulkan libtouch libhid libunpack vfs-core netdrive libcrypto guardian-core compat-arm64}"
 
 # Firmware for the memory card of ARM boards, see tools/raspi-firmware.sh.
 RASPI_FIRMWARE="${RASPI_FIRMWARE:-target/raspi-firmware}"
@@ -640,6 +640,12 @@ smoke_one() {
     disk+=(-device qemu-xhci,id=fast -device usb-kbd,bus=fast.0)
     disk+=(-device usb-storage,drive=stick,bus=fast.0)
     hardware+=("HD Audio is ready")
+  elif [ "$controller" = "nvme" ]; then
+    disk+=(-device nvme,serial=hollowstar,drive=disk)
+    disk+=(-device intel-hda -device hda-output,audiodev=sound)
+    disk+=(-device qemu-xhci,id=fast -device usb-mouse,bus=fast.0 -device usb-kbd,bus=fast.0)
+    disk+=(-device usb-storage,drive=stick,bus=fast.0)
+    hardware+=("HD Audio is ready")
   else
     disk+=(-device ide-hd,drive=disk,bus=ide.0 -device ide-cd,drive=cd,bus=ide.1)
     disk+=(-device AC97,audiodev=sound -device edu)
@@ -895,7 +901,7 @@ cmd_smoke() {
     # On x86_64, a 32-bit x86 program (`Hello32.hsapp`) runs natively in IA-32 compatibility mode.
     # A program in C writes a file and reads it back (TBA-7).
     # TCP/IP (TBA-21): ping QEMU's gateway, download from the web server above, BSD sockets in C.
-    smoke_one "$a" ide "Exit code 0;ARM64 OK;Read back: second line;POSIX OK;GUARDIAN OK;\[init]   Unsigned.dkex: refused, it has no signature;\[init]   Signed.dkex: signed by Smoke;\[init]   Driver Signed started;Developer mode: on;From a signed package;\[init]   Isolation, IPC, shared memory and cleanup OK;Reply from 10.0.2.2;wget: 39 bytes;wget: 20000000 bytes;Fetched over TCP from the smoke server;NET OK;Read from the CD;GNU bash, version 5;SDL OK;GLES2 OK;OPENCL OK;C++ OK;\[star]   Process;cr0 0x;00:00.0  8086:1237;0x00000000fee00;There is nothing at this place$extra_expect" \
+    smoke_one "$a" ide "Exit code 0;ARM64 OK;Read back: second line;POSIX OK;GUARDIAN OK;\[init]   Unsigned.dkex: refused, it has no signature;\[init]   Signed.dkex: signed by Smoke;\[init]   Driver Signed started;Developer mode: on;From a signed package;\[init]   Isolation, IPC, shared memory and cleanup OK;Reply from 10.0.2.2;wget: 39 bytes;wget: 20000000 bytes;Fetched over TCP from the smoke server;NET OK;Read from the CD;GNU bash, version 5;SDL OK;GLES2 OK;OPENCL OK;C++ OK;\[star]   Process;cr0 0x;00:00.0  8086:1237;0x00000000fee00;There is nothing at this place;Size:.*chosen by you;Swap is off;This system: .*;Updates are for installed systems$extra_expect" \
       "regs" "pci" "mem 0xF0000 32" "msr 0x1b" "mem 0xFFFFFFFFFFF0" \
       "write /user/smoke.txt saved on IDE" "run /system/apps/Hello.hsapp" "run /system/apps/Arm64.hsapp" \
       "${extra_cmd[@]}" \
@@ -903,13 +909,15 @@ cmd_smoke() {
       "sudo echo GUARDIAN OK" "run /system/bin/guard" "run /system/bin/hspkg install /user/smoke.hspkg" \
       "cat /system/etc/smoke.txt" "ping 10.0.2.2 2" "wget http://10.0.2.2:$WEB_PORT/hello.txt /user/wget.txt" "cat /user/wget.txt" \
       "wget http://10.0.2.2:$WEB_PORT/large.bin /user/large.bin" "rm /user/large.bin" "run /system/apps/NetTest.hsapp" \
-      "cat /cd/Disc note.txt" "run /system/bin/bash --version" \
+      "cat /cd/Disc note.txt" "run /system/bin/bash --version" "swap 32" "swap off" "update" \
       "run /system/apps/SdlTest.hsapp --selftest" "run /system/apps/Shaders.hsapp --selftest" \
       "run /system/apps/Compute.hsapp --selftest" \
       "run /system/apps/CxxTest.hsapp"
-    # The same disk on the other controller still has the file.
+    # The same disk on the other controllers still has the file.
     smoke_one "$a" ahci "saved on IDE;built by delta-cc;Read from the CD" "hello" "cat /user/smoke.txt" \
       "run /system/apps/CcHello.hsapp" "cat /cd/Disc note.txt"
+    smoke_one "$a" nvme "\\[disk]   Disk [0-9]: NVMe,;saved on IDE;saved on NVMe" \
+      "cat /user/smoke.txt" "write /user/nvme.txt saved on NVMe" "cat /user/nvme.txt"
     rm -f "target/smoke-$a.img" target/smoke-stick.img
   done
   rm -rf target/smoke.iso target/smoke-disc.txt target/smoke-guardian target/smoke-guardian.txt

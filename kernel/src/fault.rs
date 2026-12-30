@@ -14,6 +14,7 @@ pub const PAGE_FAULT: usize = 14;
 /// Bits of the error code of a page fault.
 pub const PRESENT: usize = 1;
 pub const WRITE: usize = 2;
+pub const FETCH: usize = 16;
 
 pub const NMI: usize = 2;
 const DOUBLE_FAULT: usize = 8;
@@ -29,11 +30,18 @@ pub struct Fault {
     pub user: bool,
 }
 
-/// Returns if the program can go on: the page was not in memory yet.
+/// Returns if the program can go on: the page was not in memory yet, or it can be used this way.
 pub fn handle(fault: Fault) {
-    if fault.user && fault.vector == PAGE_FAULT && fault.error & PRESENT == 0 {
+    if fault.user && fault.vector == PAGE_FAULT {
         arch::enable_irqs();
-        if swap::fault(fault.address, fault.error & WRITE != 0) {
+        let write = fault.error & WRITE != 0;
+        let can_go_on = if write || fault.error & PRESENT == 0 {
+            swap::fault(fault.address, write)
+        } else {
+            let fetch = fault.error & FETCH != 0;
+            fetch && proc::current().space.make_executable(fault.address)
+        };
+        if can_go_on {
             return;
         }
     }

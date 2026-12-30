@@ -6,7 +6,7 @@ use hal_core::Interrupt;
 
 use super::{mmu, signal};
 use crate::arch::cpu_index;
-use crate::arch::paging::USER_END;
+use crate::arch::paging::SPACE_END;
 use crate::fault::{self, Fault};
 use crate::irq;
 
@@ -170,7 +170,9 @@ fn synchronous(frame: &mut TrapFrame, syndrome: usize, address: usize) {
     if class == SYSTEM_CALL && frame.is_user() {
         return system_call(frame);
     }
-    if is_first_use(class, syndrome) && address < USER_END && mmu::active_space().mark_used(address)
+    if is_first_use(class, syndrome)
+        && address < SPACE_END
+        && mmu::active_space().mark_used(address)
     {
         return;
     }
@@ -220,10 +222,11 @@ fn describe(class: usize, syndrome: usize) -> (usize, usize) {
             let data = matches!(class, USER_DATA | KERNEL_DATA);
             // Instructions for the cache count as writes, but only read.
             let write = data && syndrome & (WRITE | CACHE) == WRITE;
-            let write = if write { fault::WRITE } else { 0 };
+            let flags =
+                (if write { fault::WRITE } else { 0 }) | (if !data { fault::FETCH } else { 0 });
             match failure(syndrome) {
-                NOT_THERE => (fault::PAGE_FAULT, write),
-                NOT_ALLOWED | NOT_MARKED_USED => (fault::PAGE_FAULT, write | fault::PRESENT),
+                NOT_THERE => (fault::PAGE_FAULT, flags),
+                NOT_ALLOWED | NOT_MARKED_USED => (fault::PAGE_FAULT, flags | fault::PRESENT),
                 0b1000 => (ALIGNMENT, syndrome),
                 _ => (fault::MACHINE_CHECK, syndrome),
             }

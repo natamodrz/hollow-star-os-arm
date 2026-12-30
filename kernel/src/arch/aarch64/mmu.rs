@@ -33,6 +33,12 @@ pub mod entry {
     pub const WRITABLE: Entry = 1 << 55;
     /// Ignored by the CPU: the frame is shared, so it must outlive this address space.
     pub const SHARED: Entry = 1 << 56;
+    /// Ignored by the CPU: a page of [`Access::Turning`]. In entries with `PRESENT` only.
+    pub const TURNS: Entry = 1 << 57;
+    /// Ignored by the CPU: the program may write to the page, but its frame can belong to other
+    /// spaces as well since a `fork`, so `Space::make_writable` comes first. In entries with
+    /// `PRESENT` only.
+    pub const LATER: Entry = 1 << 58;
 
     /// Types of memory, see `MAIR` in `boot`.
     const DEVICE: Entry = 1 << 2;
@@ -59,8 +65,19 @@ pub mod entry {
             Access::ReadOnly => COMMON | READ_ONLY | NO_EXECUTE,
             Access::ReadWrite => COMMON | WRITABLE | NO_EXECUTE,
             Access::Execute => COMMON | READ_ONLY,
+            Access::Turning => COMMON | WRITABLE | TURNS | NO_EXECUTE,
             Access::Device => DEVICE | WRITABLE | NO_EXECUTE,
             Access::Screen => COMMON | NOT_CACHED | WRITABLE | NO_EXECUTE,
+        }
+    }
+
+    /// Sets or clears hardware write permission in a present entry (`READ_ONLY` is inverted from
+    /// [`WRITABLE`] on ARM64).
+    pub fn set_writable(entry: Entry, writable: bool) -> Entry {
+        if writable {
+            (entry | WRITABLE) & !READ_ONLY
+        } else {
+            (entry & !WRITABLE) | READ_ONLY
         }
     }
 }
@@ -154,6 +171,11 @@ pub fn init(regions: &[MemoryRegion], layout: &KernelLayout) -> Option<MmuConfig
         nx_enabled: true,
     })
 }
+
+/// Programs on ARM64 ask the kernel for uptime (vDSO clock page is `x86_64`-only for now).
+pub const CLOCK_ADDRESS: Option<usize> = None;
+
+pub fn show_uptime(_ms: u64) {}
 
 /// Lets the CPUs see entries that were just written where there was none.
 pub fn entries_added() {

@@ -55,6 +55,9 @@ pub struct Entry<'a> {
     pub command: Text<160>,
     /// It needs a terminal.
     pub terminal: bool,
+    /// Name or path of its icon, and the class of its windows. Both may be empty.
+    pub icon: &'a str,
+    pub class: &'a str,
 }
 
 /// Reads a `.desktop` file. `None` if no menu shall show it.
@@ -75,6 +78,8 @@ pub fn entry(text: &str, polish: bool) -> Option<Entry<'_>> {
             "Name" => entry.name = value,
             "Name[pl]" if polish => translated = value,
             "Terminal" => entry.terminal = value == "true",
+            "Icon" => entry.icon = value,
+            "StartupWMClass" => entry.class = value,
             "NoDisplay" | "Hidden" if value == "true" => return None,
             "Exec" => entry.command = without_fields(value)?,
             _ => {}
@@ -84,6 +89,71 @@ pub fn entry(text: &str, polish: bool) -> Option<Entry<'_>> {
         entry.name = translated;
     }
     (application && !entry.name.is_empty() && !entry.command.is_empty()).then_some(entry)
+}
+
+/// The name of a program in the title of its window, as in `Welcome - Mail — Mozilla Firefox`.
+/// `program` has the names that windows give for their program, such as `firefox-esr`, one in a line.
+pub fn name_in_title<'a>(title: &'a str, program: &str) -> Option<&'a str> {
+    /// Longer ones are rather the name of a page or file.
+    const LONGEST: usize = 32;
+    let separate = |c: char| !c.is_alphanumeric();
+    let means_it = |part: &&str| {
+        let known = |word: &str| {
+            let mut names = program.split(separate);
+            // `org.gnome.gedit` is also the address of a page.
+            names.any(|name| {
+                let says_much = name.len() > 2 && !["org", "com", "net"].contains(&name);
+                says_much && name.eq_ignore_ascii_case(word)
+            })
+        };
+        part.len() <= LONGEST && part.split(separate).any(known)
+    };
+    let parts = [" — ", " – ", " - "].map(|between| title.rsplit_once(between));
+    let mut ends = parts.iter().flatten().map(|(_, end)| end.trim());
+    let mut starts = [" — ", " – ", " - "]
+        .into_iter()
+        .filter_map(|between| Some(title.split_once(between)?.0.trim()));
+    let whole = parts.iter().all(Option::is_none).then_some(title.trim());
+    ends.find(means_it)
+        .or_else(|| starts.find(means_it))
+        .or(whole.filter(means_it))
+}
+
+/// What a program without a `.desktop` file is called: `org.gnome.gedit` is `Gedit`.
+pub fn name_of_class(class: &str) -> Text<40> {
+    let last = class.rsplit('.').find(|part| !part.is_empty());
+    let mut letters = last.unwrap_or(class).chars();
+    let mut name = Text::default();
+    letters.next().into_iter().for_each(|first| {
+        name.push(first.to_ascii_uppercase());
+    });
+    name.push_str(letters.as_str());
+    name
+}
+
+/// The name that the `.desktop` file of a program has for it. `program` as in [`name_in_title`].
+#[cfg(target_os = "none")]
+pub fn name_in_menu(program: &str) -> Option<Text<40>> {
+    let root = root();
+    let read = |name: &str| {
+        let mut path = Text::<240>::from(&*root);
+        path.push_str("/usr/share/applications/");
+        path.push_str(name);
+        path.push_str(".desktop");
+        let file = fs::read(&path).ok()?;
+        let entry = entry(core::str::from_utf8(&file).ok()?, crate::i18n::polish())?;
+        Some(Text::from(entry.name))
+    };
+    let names = program
+        .lines()
+        .filter(|name| !name.is_empty() && !name.contains('/'));
+    names.into_iter().find_map(|name| {
+        let mut small = Text::<64>::default();
+        name.chars().for_each(|c| {
+            small.push(c.to_ascii_lowercase());
+        });
+        read(name).or_else(|| read(&small))
+    })
 }
 
 /// The command without `%f`, `%U` and similar, which stand for files to open.
@@ -113,11 +183,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finds_the_program_in_a_title() {
+        let firefox = "firefox-esr\nNavigator";
+        for title in [
+            "Mozilla Firefox",
+            "Welcome - Gmail — Mozilla Firefox",
+            "A page about firefox - News — Mozilla Firefox",
+        ] {
+            assert_eq!(name_in_title(title, firefox), Some("Mozilla Firefox"));
+        }
+        // Without the end, as long titles come.
+        assert_eq!(
+            name_in_title("A very long title of a page - ", firefox),
+            None
+        );
+        assert_eq!(name_in_title("Welcome - Gmail", firefox), None);
+        assert_eq!(name_in_title("ola@star: ~", "XTerm\nxterm"), None);
+        assert_eq!(
+            name_in_title("Krita - picture.png", "org.kde.krita"),
+            Some("Krita")
+        );
+        assert_eq!(name_in_title("a.org - b", "org.gnome.gedit"), None);
+        assert_eq!(name_in_title("Files", ""), None);
+        assert_eq!(&*name_of_class("org.gnome.gedit"), "Gedit");
+        assert_eq!(&*name_of_class("XTerm"), "XTerm");
+        assert_eq!(&*name_of_class(""), "");
+    }
+
+    #[test]
     fn reads_desktop_files() {
         let text = "[Desktop Entry]\nType=Application\nName=Clock\nName[pl]=Zegar\n\
-                    Exec=xclock -d %U\nTerminal=false\n[Desktop Action new]\nName=New\nExec=no\n";
+                    Exec=xclock -d %U\nTerminal=false\nIcon=clock\n\
+                    StartupWMClass=XClock\n[Desktop Action new]\nName=New\nExec=no\n";
         let found = entry(text, true).unwrap();
         assert_eq!((found.name, &*found.command), ("Zegar", "xclock -d"));
+        assert_eq!((found.icon, found.class), ("clock", "XClock"));
         assert_eq!(entry(text, false).unwrap().name, "Clock");
         assert!(entry("[Desktop Entry]\nType=Link\nName=a\nExec=b\n", false).is_none());
         let hidden = text.replace("Terminal=false", "NoDisplay=true");

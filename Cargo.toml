@@ -28,6 +28,7 @@ members = [
     "userland/delta-abi",
     "userland/libdelta",
     "userland/netstack",
+    "userland/slots",
     "userland/init",
     "userland/shell",
     "userland/selftest",
@@ -41,6 +42,7 @@ members = [
     "userland/libcrypto",
     "userland/libvulkan",
     "userland/libtouch",
+    "userland/libhid",
     "userland/libunpack",
     "compat-arm64",
     "compat-arm64/runner",
@@ -85,10 +87,14 @@ members = [
     "apps/utilities/tasks",
     "apps/utilities/network",
     "apps/utilities/fonts",
+    "apps/utilities/app-icons",
     "apps/utilities/hspkg",
     "apps/utilities/packages",
+    "apps/utilities/drivers",
+    "apps/utilities/drivers-command",
     "apps/utilities/linux",
     "apps/utilities/update",
+    "apps/utilities/update-command",
     "apps/sounds",
     "apps/system",
     "apps/terminal",
@@ -97,13 +103,14 @@ members = [
     "apps/tray/battery",
     "apps/tray/network",
     "apps/tray/volume",
+    "apps/tray/brightness",
     "apps/tray/eject",
     "apps/tray/gamemode",
     "apps/tray/update",
 ]
 
 [workspace.package]
-version = "0.7.171"
+version = "0.7.221"
 edition = "2024"
 license = "GPL-3.0-or-later"
 

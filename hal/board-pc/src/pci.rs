@@ -23,6 +23,7 @@ const NO_INTERRUPTS: u32 = 1 << 10;
 /// Class, subclass and programming interface.
 const IDE: u32 = 0x0101;
 const AHCI: u32 = 0x01_0601;
+const NVME: u32 = 0x01_0802;
 
 /// Class and subclass.
 const AC97: u32 = 0x0401;
@@ -51,6 +52,8 @@ const NVIDIA: u32 = 0x10DE;
 const HDA_BYTES: usize = 0x4000;
 /// Registers of all 32 ports an AHCI controller can have.
 const AHCI_BYTES: usize = 0x1100;
+/// NVMe registers (`CAP..ACQ`) plus admin and I/O doorbells.
+const NVME_BYTES: usize = 0x4000;
 
 /// 32 bits at `place`: `bus << 16 | device << 11 | function << 8 | offset`.
 pub fn read_settings(place: u32) -> u32 {
@@ -277,6 +280,15 @@ pub fn describe(out: &mut dyn fmt::Write) -> fmt::Result {
 /// The most of the first memory BAR that a driver from disk gets.
 const MOST_MEMORY: u32 = 64 << 20;
 
+/// Intel LPSS Synopsys DesignWare I2C controllers (Bay Trail, Braswell, Skylake/Kaby Lake).
+fn is_lpss_i2c(vendor: u32, product: u32) -> bool {
+    vendor == INTEL
+        && matches!(
+            product,
+            0x0F41..=0x0F47 | 0x22C1..=0x22C7 | 0x9D60..=0x9D65
+        )
+}
+
 /// Whether a built-in driver (or the kernel) uses a device of this class and ID.
 fn built_in(class: u32, vendor: u32, product: u32) -> bool {
     let known_network = matches!(
@@ -285,7 +297,8 @@ fn built_in(class: u32, vendor: u32, product: u32) -> bool {
     );
     match class >> 8 {
         // Disks, sound, USB.
-        0x0101 | 0x0106 | 0x0401 | 0x0403 | 0x0C03 => true,
+        0x0101 | 0x0106 | 0x0108 | 0x0401 | 0x0403 | 0x0C03 => true,
+        0x0C80 => is_lpss_i2c(vendor, product),
         0x0200 => known_network,
         CARD_READER => true,
         _ if (vendor, product) == RTS5227 => true,
@@ -378,6 +391,114 @@ pub fn other_devices() -> [Option<Device>; OTHER_DEVICES] {
 pub fn enable_device(address: u32) {
     let device = Function(1 << 31 | address & 0x00FF_FF00);
     device.command(USE_PORTS | USE_MEMORY | BUS_MASTER, NO_INTERRUPTS);
+}
+
+/// Decoded PCI Base Address Register (32-bit I/O, 32-bit MMIO, or 64-bit MMIO).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciBar {
+    pub phys: u64,
+    pub size: u64,
+    /// Bit 0 = I/O space, bit 1 = 64-bit memory BAR, bit 2 = prefetchable (VRAM-friendly).
+    pub flags: u32,
+}
+
+/// Reads and sizes BAR `index` (`0..=5`) of the PCI function at `address`, including 64-bit BARs
+/// above 4 GiB. Returns `None` if `index >= 6`, if `index` is the upper half of a 64-bit BAR, or
+/// if the BAR is unimplemented (`size == 0`).
+pub fn bar_info(address: u32, index: u8) -> Option<PciBar> {
+    if index >= 6 {
+        return None;
+    }
+    let device = Function(1 << 31 | address & 0x00FF_FF00);
+    // Reject the upper half of a preceding 64-bit BAR.
+    let mut scan = 0u8;
+    while scan < index {
+        let bar = device.bar(scan);
+        let wide = bar & 1 == 0 && bar & 6 == 4;
+        if wide && scan + 1 == index {
+            return None;
+        }
+        scan += if wide { 2 } else { 1 };
+    }
+    let low = device.bar(index);
+    if low & 1 != 0 {
+        let size = u64::from(device.bar_size(index));
+        let phys = u64::from(low & 0xFFFC);
+        return (size != 0 && phys != 0).then_some(PciBar {
+            phys,
+            size,
+            flags: 1,
+        });
+    }
+    let wide = low & 6 == 4;
+    if wide && index >= 5 {
+        return None;
+    }
+    let prefetch = if low & 8 != 0 { 4 } else { 0 };
+    let high = if wide { device.bar(index + 1) } else { 0 };
+    let phys = u64::from(low & !0xF) | (u64::from(high) << 32);
+    let offset = BAR0 + index * 4;
+    let command = device.read(COMMAND);
+    device.command(0, USE_PORTS | USE_MEMORY);
+    device.write(offset, 0xFFFF_FFFF);
+    let mask_low = device.read(offset) & !0xF;
+    let mask_high = if wide {
+        device.write(offset + 4, 0xFFFF_FFFF);
+        let m = device.read(offset + 4);
+        device.write(offset + 4, high);
+        m
+    } else {
+        0xFFFF_FFFF
+    };
+    device.write(offset, low);
+    device.write16(COMMAND, command as u16);
+    let mask = u64::from(mask_low) | (u64::from(mask_high) << 32);
+    let size = (!mask).wrapping_add(1);
+    (size != 0 && phys != 0).then_some(PciBar {
+        phys,
+        size,
+        flags: (if wide { 2 } else { 0 }) | prefetch,
+    })
+}
+
+/// Reads a 32-bit configuration register of the PCI function at `address`.
+pub fn read_config(address: u32, offset: u8) -> u32 {
+    let device = Function(1 << 31 | address & 0x00FF_FF00);
+    device.read(offset & !3)
+}
+
+/// Writes a 32-bit configuration register of the PCI function at `address`.
+pub fn write_config(address: u32, offset: u8, value: u32) {
+    let device = Function(1 << 31 | address & 0x00FF_FF00);
+    device.write(offset & !3, value);
+}
+
+/// Enables a single PCI Message Signaled Interrupt (MSI) on the PCI function at `address`,
+/// targeting `lapic_id` with IDT `vector`. Disables legacy INTx so the device does not fire both.
+pub fn enable_msi(address: u32, vector: u8, lapic_id: u8) -> bool {
+    const CAP_MSI: u32 = 0x05;
+    let device = Function(1 << 31 | address & 0x00FF_FF00);
+    let Some(cap) = device.capability(CAP_MSI) else {
+        return false;
+    };
+    let head = device.read(cap);
+    let ctrl = (head >> 16) as u16;
+    let is_64bit = (ctrl & (1 << 7)) != 0;
+    let msg_addr = 0xFEE0_0000u32 | (u32::from(lapic_id) << 12);
+    let msg_data = u32::from(vector);
+    device.write(cap + 4, msg_addr);
+    if is_64bit {
+        device.write(cap + 8, 0);
+        device.write16(cap + 12, msg_data as u16);
+    } else {
+        device.write16(cap + 8, msg_data as u16);
+    }
+    // Single message (bits 6:4 = 0) + MSI enable (bit 0 = 1).
+    let new_ctrl = (ctrl & !(0b111 << 4)) | 1;
+    device.write16(cap + 2, new_ctrl);
+    // Disable legacy INTx now that MSI is active.
+    device.command(USE_PORTS | USE_MEMORY | BUS_MASTER | NO_INTERRUPTS, 0);
+    true
 }
 
 /// The power management of an Intel chipset, in the bridge to the old devices: two registers that
@@ -714,6 +835,15 @@ fn add_usb(device: &Function, found: &mut DeviceList) {
             device.command(USE_MEMORY | BUS_MASTER, 0);
             (DeviceKind::Xhci, Some((registers, XHCI_BYTES)))
         }
+        _ if class >> 8 == 0x0C80 && registers != 0 => {
+            let id = device.read(0);
+            if !is_lpss_i2c(id & 0xFFFF, id >> 16) {
+                return;
+            }
+            device.wake();
+            device.command(USE_MEMORY, 0);
+            (DeviceKind::I2c, Some((registers, 0x1000)))
+        }
         _ => return,
     };
     if class == UHCI && ports[0].start == 0 {
@@ -800,6 +930,8 @@ pub struct IntelHd {
     /// The ninth generation (Skylake, Kaby Lake, Coffee Lake, Comet Lake): other planes, and a
     /// table with entries of 64 bits.
     pub gen9: bool,
+    /// Offset of display/plane MMIO registers (`0` on Core HD, `0x18_0000` on Bay Trail / Valleyview).
+    pub display_base: u32,
 }
 
 /// Skylake (`19xx`), Kaby Lake (`59xx`), Coffee Lake (`3E9x`, `3EAx`) and Comet Lake (`9BAx`,
@@ -821,6 +953,9 @@ pub(crate) fn gen9_reserved(control: u32) -> u32 {
 pub fn intel_hd() -> Option<IntelHd> {
     const SANDY_BRIDGE: [u32; 7] = [0x102, 0x106, 0x10A, 0x112, 0x116, 0x122, 0x126];
     const IVY_BRIDGE: [u32; 6] = [0x152, 0x156, 0x15A, 0x162, 0x166, 0x16A];
+    // Intel Bay Trail / Valleyview Gen7 (Atom Z36xxx/Z37xxx, Pentium N3510–N3540, Celeron N28xx).
+    const VALLEYVIEW: [u32; 6] = [0x0F30, 0x0F31, 0x0F32, 0x0F33, 0x0155, 0x0157];
+    const VLV_DISPLAY_BASE: u32 = 0x18_0000;
     // Bits of the Haswell numbers: kind of computer, then size and version.
     const HASWELL: [u32; 3] = [0x400, 0xA00, 0xD00];
     const CONTROL: u8 = 0x50;
@@ -836,8 +971,9 @@ pub fn intel_hd() -> Option<IntelHd> {
         let id = id >> 16;
         let haswell = HASWELL.contains(&(id & 0xFF00)) && matches!(id & 0xF0, 0x00 | 0x10 | 0x20);
         let gen9 = is_gen9(id);
+        let valleyview = VALLEYVIEW.contains(&id);
         let planes = match id {
-            _ if SANDY_BRIDGE.contains(&id) => 2,
+            _ if SANDY_BRIDGE.contains(&id) || valleyview => 2,
             _ if IVY_BRIDGE.contains(&id) || haswell || gen9 => 3,
             _ => return false,
         };
@@ -858,6 +994,7 @@ pub fn intel_hd() -> Option<IntelHd> {
                 control,
                 haswell,
                 gen9,
+                display_base: if valleyview { VLV_DISPLAY_BASE } else { 0 },
             });
         }
         true
@@ -898,6 +1035,26 @@ fn enable_sata_ports(device: &Function) {
 
 fn add(device: &Function, found: &mut DeviceList) {
     let class = device.read(CLASS) >> 8;
+    if class == NVME {
+        let low = device.bar(0);
+        let high = if low & 4 != 0 {
+            u64::from(device.bar(1))
+        } else {
+            0
+        };
+        let base = u64::from(low & !0xF) | (high << 32);
+        if low & 1 == 0 && base != 0 {
+            device.wake();
+            device.command(USE_MEMORY | BUS_MASTER, NO_INTERRUPTS);
+            found.add(Device {
+                kind: DeviceKind::Nvme,
+                ports: [PortRange::NONE; Device::PORTS],
+                memory: Some((base, NVME_BYTES)),
+                irq: device.irq(),
+            });
+        }
+        return;
+    }
     let registers = device.bar(5) & !0xF;
     if class == AHCI && registers != 0 {
         device.command(USE_MEMORY | BUS_MASTER, NO_INTERRUPTS);

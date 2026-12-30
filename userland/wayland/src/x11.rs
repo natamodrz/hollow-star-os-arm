@@ -15,7 +15,7 @@ use libdelta::delta_abi::CLIPBOARD_SIZE;
 use libdelta::println;
 
 use crate::client::Client;
-use crate::screen;
+use crate::screen::{self, Icon};
 use crate::surface::{Link, Role};
 use crate::sys::{self, Io, Owned};
 use crate::{Place, Server};
@@ -27,7 +27,7 @@ const PROGRAM: &core::ffi::CStr = c"/system/bin/Xwayland";
 const LINGER: &core::ffi::CStr = c"10";
 
 /// Atoms, which are texts with a number of the server. The constants are places in the list.
-const ATOMS: [&str; 17] = [
+const ATOMS: [&str; 19] = [
     "WL_SURFACE_ID",
     "WM_PROTOCOLS",
     "WM_DELETE_WINDOW",
@@ -45,6 +45,8 @@ const ATOMS: [&str; 17] = [
     "TARGETS",
     "TEXT",
     "_HOLLOW_STAR_TEXT",
+    "_NET_WM_ICON",
+    "image/png",
 ];
 const SURFACE_ID: usize = 0;
 const PROTOCOLS: usize = 1;
@@ -57,17 +59,21 @@ const SUPPORTED: usize = 7;
 const CHECK: usize = 8;
 const ACTIVE: usize = 9;
 const UTF8: usize = 10;
+const CHANGE_STATE: usize = 11;
 const NET_CLOSE: usize = 12;
 const CLIPBOARD: usize = 13;
 const TARGETS: usize = 14;
 const ANY_TEXT: usize = 15;
 const COPIED: usize = 16;
+const NET_ICON: usize = 17;
+const IMAGE_PNG: usize = 18;
 /// Atoms with the same number everywhere.
 const ATOM: u32 = 4;
 const STRING: u32 = 31;
 const WINDOW: u32 = 33;
 const NAME: u32 = 39;
 const NORMAL_HINTS: u32 = 40;
+const CLASS: u32 = 67;
 
 // Requests.
 const CREATE_WINDOW: u8 = 1;
@@ -94,6 +100,7 @@ const QUERY_CLIENTS: u8 = 4;
 // Events.
 const CREATED: u8 = 16;
 const DESTROYED: u8 = 17;
+const UNMAPPED: u8 = 18;
 const MAP_REQUEST: u8 = 20;
 const CONFIGURED: u8 = 22;
 const CONFIGURE_REQUEST: u8 = 23;
@@ -121,6 +128,8 @@ const STACK: u32 = 64;
 const PACKET: usize = 32;
 /// Longest text or list of a window that is read, in words.
 const LONGEST: u32 = 256;
+/// The same for icons. Programs have several sizes there, the small ones mostly first.
+const LONGEST_ICON: u32 = 128 * 1024;
 /// Most windows, and most bytes that wait for Xwayland.
 const WINDOWS: usize = 4096;
 const WAITING: usize = 1024 * 1024;
@@ -144,6 +153,11 @@ struct Window {
     size: (u32, u32),
     surface: Option<u32>,
     title: String,
+    /// The names of its program, one per line.
+    program: String,
+    icon: Option<Icon>,
+    /// The icon or the names are new.
+    new_icon: bool,
     /// The program was made for Linux.
     linux: bool,
     /// The title comes from `_NET_WM_NAME`, which is better than `WM_NAME`.
@@ -179,6 +193,12 @@ enum News {
     Linked(u32, u32),
     /// Its title or its limits are different.
     Changed(u32),
+    /// The window in this surface is closed or hidden.
+    Gone(u32),
+    /// The program asked to minimize its window (`WM_CHANGE_STATE` = IconicState).
+    Minimize(u32),
+    /// A PNG image copied from an X11 program.
+    Image(Vec<u8>),
 }
 
 pub struct X11 {
@@ -202,6 +222,8 @@ pub struct X11 {
     copies: Option<u8>,
     /// The last text that came from X.
     text: String,
+    /// PNG image shared on the clipboard with X11 clients.
+    image: Option<Vec<u8>>,
     root: u32,
     /// A window of the manager itself, which nobody sees.
     own: u32,
@@ -228,6 +250,7 @@ impl X11 {
             resources: None,
             copies: None,
             text: String::new(),
+            image: None,
             root: 0,
             own: 0,
             windows: Vec::new(),
@@ -284,7 +307,11 @@ impl X11 {
     }
 
     fn ask_property(&mut self, window: u32, name: u32) {
-        self.request(GET_PROPERTY, 0, &[window, name, 0, 0, LONGEST]);
+        let longest = match name == self.atoms[NET_ICON] {
+            true => LONGEST_ICON,
+            false => LONGEST,
+        };
+        self.request(GET_PROPERTY, 0, &[window, name, 0, 0, longest]);
         self.expect(Wait::Property(window, name));
     }
 
@@ -440,10 +467,20 @@ impl X11 {
 
     // Clipboard.
 
+    /// Updates the PNG image offered to X11 clients on CLIPBOARD.
+    pub fn set_image(&mut self, image: Option<Vec<u8>>) {
+        let has = image.is_some();
+        self.image = image;
+        if self.ready && has {
+            let (own, clipboard) = (self.own, self.atoms[CLIPBOARD]);
+            self.request(SET_SELECTION_OWNER, 0, &[own, clipboard, 0]);
+        }
+    }
+
     /// The desktop has a text that X does not know: this program says it has copied it.
     pub fn offer_text(&mut self) {
         let text = screen::paste().unwrap_or_default();
-        if self.ready && !text.is_empty() && text != self.text {
+        if self.ready && ((!text.is_empty() && text != self.text) || self.image.is_some()) {
             let (own, clipboard) = (self.own, self.atoms[CLIPBOARD]);
             self.request(SET_SELECTION_OWNER, 0, &[own, clipboard, 0]);
         }
@@ -456,23 +493,43 @@ impl X11 {
         self.request(CONVERT_SELECTION, 0, &words);
     }
 
-    fn take_text(&mut self, packet: &[u8]) {
+    /// Falls back to asking for `image/png` when an X11 selection had no UTF-8 text.
+    fn ask_image(&mut self) {
+        let atoms = self.atoms;
+        let words = [
+            self.own,
+            atoms[CLIPBOARD],
+            atoms[IMAGE_PNG],
+            atoms[COPIED],
+            0,
+        ];
+        self.request(CONVERT_SELECTION, 0, &words);
+    }
+
+    fn take_text(&mut self, packet: &[u8]) -> Option<News> {
         let kind = word(packet, 8);
         let len = word(packet, 16) as usize * usize::from(packet[1] / 8);
         let data = packet.get(PACKET..PACKET + len).unwrap_or(&[]);
+        if kind == self.atoms[IMAGE_PNG] && !data.is_empty() && word(packet, 12) == 0 {
+            self.image = Some(data.to_vec());
+            return Some(News::Image(data.to_vec()));
+        }
         // Longer ones come in parts, and the desktop has no room for them.
         let known = kind == self.atoms[UTF8] || kind == STRING;
         if !known || data.is_empty() || word(packet, 12) != 0 {
-            return;
+            return None;
         }
+        self.image = None;
         self.text = String::from_utf8_lossy(data).into_owned();
         if screen::copy(&self.text).is_err() {
             println!("[wayland] The clipboard has no room for {len} bytes");
         }
+        None
     }
 
-    /// A program of X wants the text of the desktop.
+    /// A program of X wants the text or PNG image of the desktop.
     fn give_text(&mut self, packet: &[u8]) {
+        const MAX_X_IMAGE: usize = 240 * 1024;
         let [time, _, from, selection, target, property] =
             [4, 8, 12, 16, 20, 24].map(|at| word(packet, at));
         // Old programs give no property.
@@ -480,8 +537,17 @@ impl X11 {
         let atoms = self.atoms;
         let mut given = property;
         if target == atoms[TARGETS] {
-            let known = [atoms[TARGETS], atoms[UTF8], atoms[ANY_TEXT], STRING];
+            let mut known = Vec::from([atoms[TARGETS], atoms[UTF8], atoms[ANY_TEXT], STRING]);
+            if self.image.is_some() {
+                known.push(atoms[IMAGE_PNG]);
+            }
             self.set_property(from, property, ATOM, &known);
+        } else if target == atoms[IMAGE_PNG]
+            && let Some(bytes) = self.image.clone()
+            && bytes.len() <= MAX_X_IMAGE
+        {
+            let words = [from, property, atoms[IMAGE_PNG], 8, bytes.len() as u32];
+            self.request_with(CHANGE_PROPERTY, 0, &words, &bytes);
         } else if [atoms[UTF8], atoms[ANY_TEXT], STRING].contains(&target) {
             let text = screen::paste().unwrap_or_default();
             // `STRING` is Latin-1.
@@ -564,7 +630,7 @@ impl X11 {
                 self.find(id)?.linux = known && sys::is_linux(word(packet, PACKET + 12));
                 return Some(News::Changed(id));
             }
-            Wait::Text => self.take_text(packet),
+            Wait::Text => return self.take_text(packet),
             Wait::Property(id, name) => {
                 let size = usize::from(packet[1] / 8);
                 let len = word(packet, 16) as usize * size;
@@ -592,12 +658,22 @@ impl X11 {
                     self.ask_text();
                 }
             }
-            SELECTION if word(packet, 20) != 0 => {
-                const TAKE: u8 = 1;
-                const WORDS: u32 = CLIPBOARD_SIZE as u32 / 4;
-                let words = [self.own, self.atoms[COPIED], 0, 0, WORDS];
-                self.request(GET_PROPERTY, TAKE, &words);
-                self.expect(Wait::Text);
+            SELECTION => {
+                let target = word(packet, 16);
+                let prop = word(packet, 20);
+                if prop != 0 {
+                    const TAKE: u8 = 1;
+                    let words_max: u32 = if target == self.atoms[IMAGE_PNG] {
+                        60 * 1024
+                    } else {
+                        CLIPBOARD_SIZE as u32 / 4
+                    };
+                    let words = [self.own, self.atoms[COPIED], 0, 0, words_max];
+                    self.request(GET_PROPERTY, TAKE, &words);
+                    self.expect(Wait::Text);
+                } else if target == self.atoms[UTF8] {
+                    self.ask_image();
+                }
             }
             SELECTION_REQUEST => self.give_text(packet),
             CREATED if self.windows.len() < WINDOWS => {
@@ -609,7 +685,13 @@ impl X11 {
                     ..Window::default()
                 });
             }
-            DESTROYED => self.windows.retain(|window| window.id != id),
+            UNMAPPED | DESTROYED if packet[0] == kind => {
+                let surface = self.find(id)?.surface.take();
+                if kind == DESTROYED {
+                    self.windows.retain(|window| window.id != id);
+                }
+                return surface.map(News::Gone);
+            }
             CONFIGURED => {
                 let window = self.find(id)?;
                 window.size = (half(packet, 20).into(), half(packet, 22).into());
@@ -621,9 +703,9 @@ impl X11 {
             CONFIGURE_REQUEST => self.allow(packet),
             PROPERTY => {
                 let (id, name) = (word(packet, 4), word(packet, 8));
-                let known = [self.atoms[NET_NAME], self.atoms[PROTOCOLS]];
+                let known = [NET_NAME, PROTOCOLS, NET_ICON].map(|atom| self.atoms[atom]);
                 if self.find(id).is_some()
-                    && (known.contains(&name) || name == NAME || name == NORMAL_HINTS)
+                    && (known.contains(&name) || [NAME, NORMAL_HINTS, CLASS].contains(&name))
                 {
                     self.ask_property(id, name);
                 }
@@ -637,6 +719,9 @@ impl X11 {
                 }
                 if kind == self.atoms[NET_CLOSE] {
                     self.close(id);
+                }
+                if kind == self.atoms[CHANGE_STATE] && value == 3 {
+                    return self.find(id)?.surface.map(News::Minimize);
                 }
             }
             _ => {}
@@ -657,8 +742,10 @@ impl X11 {
         for name in [
             NAME,
             NORMAL_HINTS,
+            CLASS,
             self.atoms[NET_NAME],
             self.atoms[PROTOCOLS],
+            self.atoms[NET_ICON],
         ] {
             self.ask_property(id, name);
         }
@@ -733,6 +820,22 @@ impl Window {
         } else if name == atoms[PROTOCOLS] {
             let has = |atom: usize| data.chunks(4).any(|part| word(part, 0) == atoms[atom]);
             (self.closes, self.takes_focus) = (has(DELETE_WINDOW), has(TAKE_FOCUS));
+        } else if name == CLASS {
+            // The class says more than the name of this window, which may be `Navigator`.
+            let mut names = data.split(|byte| *byte == 0).map(String::from_utf8_lossy);
+            let (instance, class) = (names.next(), names.next());
+            self.program = class.unwrap_or_default().into_owned();
+            let other = instance.filter(|name| !name.eq_ignore_ascii_case(&self.program));
+            if let Some(other) = other {
+                self.program.push('\n');
+                self.program.push_str(&other);
+            }
+            self.new_icon = true;
+        } else if name == atoms[NET_ICON] && !data.is_empty() {
+            let pixels = data.as_chunks().0.iter();
+            let pixels: Vec<u32> = pixels.map(|pixel| u32::from_le_bytes(*pixel)).collect();
+            self.icon = Icon::choose(&pixels);
+            self.new_icon = true;
         }
     }
 }
@@ -839,9 +942,38 @@ impl Server {
             let (window, linked) = match news {
                 News::Linked(window, surface) => (window, Some(surface)),
                 News::Changed(window) => (window, None),
+                News::Gone(surface) => {
+                    self.vanish(Place { client, surface });
+                    continue;
+                }
+                News::Minimize(surface) => {
+                    if let Some(window) = self
+                        .surface(Place { client, surface })
+                        .and_then(|s| s.window.as_ref())
+                    {
+                        window.minimize();
+                    }
+                    continue;
+                }
+                News::Image(bytes) => {
+                    self.set_clipboard_image("image/png", bytes);
+                    continue;
+                }
             };
             self.update_window(client, window, linked);
         }
+    }
+
+    /// A window of X is closed or hidden. Xwayland keeps its surface for another second, for
+    /// desktops that show how it vanishes and still need the picture; this one has a copy.
+    fn vanish(&mut self, place: Place) {
+        let Some(surface) = self.surface(place) else {
+            return;
+        };
+        surface.close_window();
+        // Pictures on their way must not open it again. A window that comes back has a new surface.
+        (surface.role, surface.link, surface.shown) = (Role::None, None, true);
+        self.forget(place);
     }
 
     /// Gives a surface what is known about its window.
@@ -881,6 +1013,13 @@ impl Server {
         (surface.step, surface.base) = (found.step, found.base);
         surface.linux = found.linux;
         (surface.least, surface.most) = (found.least, found.most);
+        if core::mem::take(&mut found.new_icon) || linked.is_some() {
+            surface.program.clone_from(&found.program);
+            surface.icon.clone_from(&found.icon);
+            if let Some(window) = &surface.window {
+                window.set_icon(&surface.program, surface.icon.as_ref());
+            }
+        }
         if surface.title != found.title {
             surface.title.clone_from(&found.title);
             if let Some(window) = &surface.window {

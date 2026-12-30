@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -74,9 +75,30 @@ long folder_path(int fd, char out[PATH_LENGTH]) {
 
 /* Files that programs expect in every Linux system and that differ here from computer to computer:
  * a copy for this program with a line more. */
+static struct filled {
+    int fd, process;
+    char name[64];
+} filled[8];
+
+/* The copy goes with the last descriptor that this program has for it. */
+static void close_filled(int fd) {
+    for (struct filled *f = filled; f < filled + 8; f++) {
+        if (!f->process || f->fd != fd) continue;
+        int needed = f->process != getpid();
+        f->process = 0;
+        for (struct filled *other = filled; other < filled + 8; other++)
+            if (other->process && !strcmp(other->name, f->name)) needed = 1;
+        if (!needed) unlink(f->name);
+    }
+}
+
 static int open_filled(const char *seen, const char *real, int flags) {
-    char name[64], line[256] = "";
+    struct filled *new = 0;
+    char line[256] = "";
     if ((flags & O_ACCMODE) != O_RDONLY) return -1;
+    for (struct filled *f = filled; f < filled + 8; f++)
+        if (!f->process) new = f;
+    if (!new) return -1;
     if (!strcmp(seen, "/etc/resolv.conf")) {
         extern uint32_t linux_name_server(void);
         uint32_t server = linux_name_server();
@@ -94,8 +116,10 @@ static int open_filled(const char *seen, const char *real, int flags) {
                  (int)getuid(), (int)getgid(), home ? home : "/");
     }
     if (!*line) return -1;
-    snprintf(name, sizeof name, "/tmp/.linux-%d", (int)getpid());
-    int copy = open(name, O_RDWR | O_CREAT | O_TRUNC, 0600), old = open(real, O_RDONLY | O_CLOEXEC);
+    const char *last = strrchr(seen, '/') + 1;
+    snprintf(new->name, sizeof new->name, "/tmp/.linux-%d-%s", (int)getpid(), last);
+    int copy = open(new->name, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int old = open(real, O_RDONLY | O_CLOEXEC);
     char part[1024];
     ssize_t n;
     while (old >= 0 && copy >= 0 && (n = read(old, part, sizeof part)) > 0) write(copy, part, n);
@@ -104,14 +128,71 @@ static int open_filled(const char *seen, const char *real, int flags) {
     write(copy, line, strlen(line));
     lseek(copy, 0, SEEK_SET);
     if (flags & O_CLOEXEC) fcntl(copy, F_SETFD, FD_CLOEXEC);
+    new->fd = copy;
+    new->process = getpid();
     return copy;
 }
 
+/* /proc/self/maps, also with the number of this program: only this layer knows what is where. */
+static int is_maps(const char *path) {
+    char own[32];
+    snprintf(own, sizeof own, "/proc/%d/maps", (int)getpid());
+    return !strcmp(path, "/proc/self/maps") || !strcmp(path, own);
+}
+
+static long open_maps(int flags) {
+    if ((flags & O_ACCMODE) != O_RDONLY) return -EACCES;
+    int fd = memfd_create("maps", flags & O_CLOEXEC ? MFD_CLOEXEC : 0);
+    if (fd < 0) return result(-1);
+    write_maps(fd);
+    lseek(fd, 0, SEEK_SET);
+    return fd;
+}
+
+/* The descriptor that has a name in /proc or /dev, or -1. */
+int named_descriptor(const char *path) {
+    if ((uintptr_t)path < PAGE || (uintptr_t)path >= WIDE_END || *path != '/') return -1;
+    char own[32];
+    int length = snprintf(own, sizeof own, "/proc/%d/fd/", (int)getpid());
+    const char *number = !strncmp(path, own, length)             ? path + length
+                         : !strncmp(path, "/proc/self/fd/", 14) ? path + 14
+                         : !strncmp(path, "/dev/fd/", 8)        ? path + 8
+                                                                : "";
+    if (!*number || strspn(number, "0123456789") != strlen(number)) return -1;
+    return atoi(number);
+}
+
+/* Shared memory with a name, which has no file here. */
+static const char *shared_name(const char *path) {
+    int valid = (uintptr_t)path >= PAGE && (uintptr_t)path < WIDE_END;
+    return valid && !strncmp(path, "/dev/shm/", 9) && path[9] ? path + 8 : 0;
+}
+
+int unlink_shared(const char *path) {
+    const char *name = shared_name(path);
+    return name ? shm_unlink(name) : 1;
+}
+
 long linux_open(int folder, const char *path, int flags, int mode) {
+    int named = named_descriptor(path);
+    if (named >= 0) {
+        int fd = fcntl(named, flags & O_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+        if (fd < 0) return -ENOENT;
+        if (is_memory(fd)) lseek(fd, 0, SEEK_SET);
+        return fd;
+    }
+    const char *shared = shared_name(path);
+    if (shared) {
+        int fd = shm_open(shared, flags, mode);
+        if (fd >= 0 && !(flags & O_CLOEXEC)) fcntl(fd, F_SETFD, 0);
+        return result(fd);
+    }
     enum { ONLY_PATH = 0x200000 };
     char real[PATH_LENGTH];
-    if ((uintptr_t)path >= PAGE && (uintptr_t)path < USER_END && !strncmp(path, "/dev/pt", 7))
+    if ((uintptr_t)path >= PAGE && (uintptr_t)path < WIDE_END && !strncmp(path, "/dev/pt", 7))
         return open_pty(path, flags);
+    if (is_sound(path)) return open_sound(path, flags);
+    if ((uintptr_t)path >= PAGE && (uintptr_t)path < WIDE_END && is_maps(path)) return open_maps(flags);
     long kind = find_file(folder, path, !(flags & O_NOFOLLOW), real);
     if (kind < 0) return kind;
     if (kind == LINK && !(flags & ONLY_PATH)) return -ELOOP;
@@ -132,22 +213,33 @@ long linux_open(int folder, const char *path, int flags, int mode) {
 }
 
 long linux_close(int fd) {
+    /* Not a descriptor of the program, which may close all numbers there are. */
+    if (memory_keeps(fd) || pty_keeps(fd) || events_keep(fd)) return -EBADF;
     struct folder *folder = folder_of(fd);
     if (folder) {
         if (folder->list) closedir(folder->list);
         folder->used = 0;
     }
     close_pty(fd);
-    return result(close(fd));
+    close_events(fd);
+    close_sound(fd);
+    int error = close(fd);
+    if (!error) close_filled(fd);
+    return result(error);
 }
 
-struct linux_stat {
-    uint64_t dev, ino, nlink;
-    uint32_t mode, uid, gid, pad;
-    uint64_t rdev;
-    int64_t size, blksize, blocks;
-    int64_t times[6], unused[3];
-};
+/* Programs close with it all that a new program should not get. */
+long linux_close_range(unsigned first, unsigned last, unsigned flags) {
+    enum { UNSHARE = 2, ON_EXEC = 4, NUMBERS = 1024 };
+    if (first > last || flags & ~(UNSHARE | ON_EXEC)) return -EINVAL;
+    for (unsigned fd = first; fd <= last && fd < NUMBERS; fd++) {
+        if (flags & ON_EXEC)
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+        else
+            linux_close(fd);
+    }
+    return 0;
+}
 
 static long give_stat(int error, struct stat *info, struct linux_stat *out) {
     if (error) return result(-1);
@@ -176,6 +268,9 @@ long linux_stat(int folder, const char *path, void *out, int flags) {
     struct stat info;
     char real[PATH_LENGTH];
     if ((flags & EMPTY_PATH) && (!path || !*path)) return linux_fstat(folder, out);
+    int named = named_descriptor(path);
+    if (named >= 0 && !(flags & AT_SYMLINK_NOFOLLOW)) return linux_fstat(named, out);
+    if (sound_stat(path, &info)) return give_stat(0, &info, out);
     long kind = find_file(folder, path, !(flags & AT_SYMLINK_NOFOLLOW), real);
     if (kind < 0) return kind;
     int failed = stat(real, &info);
@@ -183,6 +278,11 @@ long linux_stat(int folder, const char *path, void *out, int flags) {
         char target[PATH_LENGTH];
         info.st_mode = S_IFLNK | 0777;
         info.st_size = read_target(real, target);
+    }
+    uint64_t number;
+    if (!failed && has_two_names(real, &number)) {
+        info.st_nlink = 2;
+        info.st_ino = number;
     }
     return give_stat(failed, &info, out);
 }
@@ -202,7 +302,7 @@ struct linux_dirent {
     char name[];
 };
 
-long linux_getdents(int fd, void *out, size_t size) {
+long linux_getdents(int fd, void *out, size_t size, int old) {
     struct folder *folder = folder_of(fd);
     if (!folder) return -ENOTDIR;
     if (!folder->list && !(folder->list = opendir(folder->path))) return result(-1);
@@ -213,7 +313,9 @@ long linux_getdents(int fd, void *out, size_t size) {
         if (!entry) return done;
         if (!is_listed(folder->path, entry->d_name)) continue;
         size_t name = strlen(entry->d_name) + 1;
-        size_t length = (offsetof(struct linux_dirent, name) + name + 7) & ~7ul;
+        /* The old form has the type behind the name, in the last byte. */
+        size_t begin = old ? offsetof(struct linux_dirent, type) : offsetof(struct linux_dirent, name);
+        size_t length = (begin + name + old + 7) & ~7ul;
         if (done + length > size) {
             folder->waiting = entry;
             return done ? (long)done : -EINVAL;
@@ -224,10 +326,31 @@ long linux_getdents(int fd, void *out, size_t size) {
         to->length = length;
         /* Links are files too, so programs have to look. */
         enum { UNKNOWN = 0, DIRECTORY = 4 };
-        to->type = entry->d_type == DIRECTORY ? DIRECTORY : UNKNOWN;
-        memcpy(to->name, entry->d_name, name);
+        *(old ? (uint8_t *)to + length - 1 : &to->type) =
+            entry->d_type == DIRECTORY ? DIRECTORY : UNKNOWN;
+        memcpy((char *)to + begin, entry->d_name, name);
         done += length;
     }
+}
+
+/* The place in a folder is the number of entries before it (`next` in the entries). */
+long linux_seek(int fd, int64_t place, int from) {
+    struct folder *folder = folder_of(fd);
+    if (!folder) return result(lseek(fd, place, from));
+    if (from == SEEK_CUR) place += folder->number;
+    if ((from != SEEK_SET && from != SEEK_CUR) || place < 0) return -EINVAL;
+    if (place && place == folder->number) return place;
+    /* Reading from the beginning also finds what is new. */
+    if (folder->list) closedir(folder->list);
+    folder->waiting = 0;
+    folder->number = 0;
+    if (!(folder->list = opendir(folder->path))) return result(-1);
+    while (folder->number < place) {
+        struct dirent *entry = readdir(folder->list);
+        if (!entry) break;
+        folder->number += is_listed(folder->path, entry->d_name);
+    }
+    return place;
 }
 
 struct linux_termios {
@@ -241,6 +364,8 @@ long linux_ioctl(int fd, unsigned long request, void *argument) {
     struct linux_termios *theirs = argument;
     int known;
     long answer = pty_ioctl(fd, request, argument, &known);
+    if (known) return answer;
+    answer = sound_ioctl(fd, request, argument, &known);
     if (known) return answer;
     if (request >= TCSETS && request <= TCSETSF) {
         if (tcgetattr(fd, &settings)) return result(-1);

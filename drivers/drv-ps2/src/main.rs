@@ -71,23 +71,20 @@ fn serve() -> Result<()> {
     let port = port_create(16)?;
     // Early requests wait until the devices are ready.
     service_register(SVC_KBD, port)?;
-    let controller = Controller;
+    let mut controller = Controller;
     let device = controller.start();
     let mut keyboard = Keyboard::default();
-    let mut pointer = Pointer::new(device);
-    let mut usb_driver = None;
     if Controller::EXISTS {
-        println!(
-            "[input]  PS/2 keyboard{}",
-            match device {
-                Some(Device::Touchpad) => " and Synaptics touchpad",
-                Some(Device::Mouse(_)) => " and pointer",
-                None => "",
-            }
-        );
+        match &device {
+            Some(Device::Touchpad(pad)) => println!("[input]  PS/2 keyboard and {pad}"),
+            Some(Device::Mouse(_)) => println!("[input]  PS/2 keyboard and pointer"),
+            None => println!("[input]  PS/2 keyboard"),
+        }
         irq_bind(port, KEYBOARD_IRQ)?;
         irq_bind(port, POINTER_IRQ)?;
     }
+    let mut pointer = Pointer::new(device);
+    let mut usb_driver = None;
 
     loop {
         let msg = if pointer.waits() {
@@ -115,9 +112,9 @@ fn serve() -> Result<()> {
                         keyboard.byte(byte);
                     }
                 }
-                if pointer.is_confused() && device == Some(Device::Touchpad) {
+                if pointer.is_confused() {
                     println!("[input]  The touchpad becomes a mouse");
-                    pointer = Pointer::new(Some(controller.start_mouse()));
+                    pointer = Pointer::new(Some(controller.start_mouse(true)));
                 }
                 irq_ack(msg.flags)?;
                 continue;

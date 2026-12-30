@@ -9,10 +9,14 @@ fn main() {
         "src/calls.c",
         "src/memory.c",
         "src/files.c",
+        "src/events.c",
+        "src/simple.c",
         "src/terminals.c",
         "src/names.c",
         "src/threads.c",
         "src/graphics.c",
+        "src/sound.c",
+        "src/vdso.c",
     ]);
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
         println!("cargo:rerun-if-changed=libs/calls.h");

@@ -15,24 +15,6 @@ char program_path[PATH_LENGTH];
 
 #ifdef __x86_64__
 
-struct elf {
-    uint8_t magic[4], class, data, version, system, rest[8];
-    uint16_t type, machine;
-    uint32_t version2;
-    uint64_t entry, segments, sections;
-    uint32_t flags;
-    uint16_t size, segment_size, segment_count, section_size, section_count, names;
-};
-
-struct segment {
-    uint32_t type, flags;
-    uint64_t offset, address, physical, file_size, memory_size, align;
-};
-
-enum { TYPE_FIXED = 2, TYPE_ANYWHERE = 3, MACHINE_X86_64 = 62 };
-enum { LOAD = 1, INTERPRETER = 3, MAX_SEGMENTS = 32 };
-enum { EXECUTE = 1, WRITE = 2, READ = 4 };
-
 /* Programs that can lie anywhere, the area of `mmap` is for the dynamic linker. */
 #define ANYWHERE 0x01000000ul
 #define STACK_SIZE (8ul << 20)
@@ -53,8 +35,8 @@ long delta_call(long number, long a, long b, long c, long d) {
     return value;
 }
 
-/* The kernel starts this instead of a system call of Linux, on the stack of the program, with the
- * saved registers there and in rdi. 105 = SignalReturn. Linux keeps the vector
+/* The kernel starts this instead of a system call of Linux, on the stack from `use_own_stack`, with
+ * the saved registers there and in rdi. 105 = SignalReturn. Linux keeps the vector
  * registers, and C code uses them. */
 __asm__(".global linux_entry\n"
         "linux_entry:\n"
@@ -157,11 +139,12 @@ static uintptr_t push_text(uintptr_t *top, const char *text) {
  * Returns the stack pointer. */
 static uintptr_t fill_stack(uintptr_t top, int count, char **arguments, const struct loaded *program,
                             uintptr_t linker) {
-    /* A note of our C library for its own programs. */
+    /* Notes of our C library for its own programs. */
     unsetenv("DELTA_FDS");
+    unsetenv("DELTA_EMPTY");
     size_t variables = 0;
     while (environ[variables]) variables++;
-    size_t words = 1 + count + 1 + variables + 1 + 2 * 16 + 2;
+    size_t words = 1 + count + 1 + variables + 1 + 2 * 17 + 2;
     uintptr_t platform = push_text(&top, "x86_64");
     uintptr_t name = push_text(&top, program_path);
     top = (top - 16) & ~15ul;
@@ -187,8 +170,10 @@ static uintptr_t fill_stack(uintptr_t top, int count, char **arguments, const st
         {14, getegid()},             {15, platform},
         {16, features},              {23, 0},
         {25, random},                {31, name},
+        /* A C library ignores 0. */
+        {33, make_vdso()},
     };
-    _Static_assert(sizeof notes / sizeof *notes == 16, "`words` counts them");
+    _Static_assert(sizeof notes / sizeof *notes == 17, "`words` counts them");
     memcpy(next, notes, sizeof notes);
     next += 2 * (sizeof notes / sizeof *notes);
     next[0] = next[1] = 0;
@@ -215,10 +200,8 @@ int is_linux_program(const char *path) {
 }
 
 /* Another program in the same process. One for Linux needs this one again. */
-long linux_execve(const char *path, char **arguments, char **variables) {
-    enum { MOST = 256 };
+static long replace(const char *path, char **arguments, char **variables) {
     char real[PATH_LENGTH], line[PATH_LENGTH] = {0};
-    static char *all[MOST + 8];
     long kind = find_file(AT_FDCWD, path, 1, real);
     if (kind < 0) return kind;
     if (kind == MISSING) return -ENOENT;
@@ -231,7 +214,10 @@ long linux_execve(const char *path, char **arguments, char **variables) {
         close(fd);
         if (n < 2 || line[0] != '#' || line[1] != '!') return result(execve(real, arguments, variables));
     }
-    int n = 0;
+    size_t count = 0, n = 0;
+    while (arguments && arguments[count]) count++;
+    char **all = malloc((count + 8) * sizeof *all);
+    if (!all) return -ENOMEM;
     all[n++] = "linux";
     if (line[0]) {
         /* A script: its interpreter, at most one argument, then the script. */
@@ -239,6 +225,8 @@ long linux_execve(const char *path, char **arguments, char **variables) {
         char *program = line + 2 + strspn(line + 2, " \t");
         char *rest = program + strcspn(program, " \t");
         if (*rest) *rest++ = 0, rest += strspn(rest, " \t");
+        all[n++] = "-n";
+        all[n++] = (char *)path;
         all[n++] = program;
         if (*rest) all[n++] = rest;
         all[n++] = (char *)path;
@@ -247,17 +235,76 @@ long linux_execve(const char *path, char **arguments, char **variables) {
         all[n++] = arguments && arguments[0] ? arguments[0] : (char *)path;
         all[n++] = real;
     }
-    for (int i = 1; arguments && arguments[0] && arguments[i]; i++) {
-        if (n >= MOST) return -E2BIG;
-        all[n++] = arguments[i];
-    }
+    for (size_t i = 1; i < count; i++) all[n++] = arguments[i];
     all[n] = 0;
     /* This program: where a package puts it, or where it was started from. */
-    static const char *places[] = {"/system/bin/linux", "/user/bin/linux"};
-    for (int i = 0; i < 2; i++)
-        if (!access(places[i], F_OK)) return result(execve(places[i], all, variables));
     extern const char *delta_program_path(void);
-    return result(execve(delta_program_path(), all, variables));
+    const char *places[] = {"/system/bin/linux", "/user/bin/linux", delta_program_path()};
+    int place = 0;
+    while (place < 2 && access(places[place], F_OK)) place++;
+    long error = result(execve(places[place], all, variables));
+    free(all);
+    return error;
+}
+
+struct replacing {
+    const char *path;
+    char **arguments, **variables;
+    long error;
+};
+
+__attribute__((used)) static void replace_there(struct replacing *all) {
+    all->error = replace(all->path, all->arguments, all->variables);
+}
+
+/* `posix_spawn` and others give the new process a stack that is only large enough for the call in
+ * Linux, where the kernel has its own. Ours needs more, so it brings one along. */
+long linux_execve(const char *path, char **arguments, char **variables) {
+    enum { SIZE = 128 * 1024 };
+    struct replacing all = {path, arguments, variables, 0};
+    char *stack = malloc(SIZE);
+    if (!stack) return -ENOMEM;
+#ifdef __x86_64__
+    struct replacing *what = &all;
+    /* The called function keeps rbx. */
+    __asm__ volatile("mov %%rsp, %%rbx\n"
+                     "mov %1, %%rsp\n"
+                     "call replace_there\n"
+                     "mov %%rbx, %%rsp\n"
+                     : "+D"(what)
+                     : "r"((uintptr_t)(stack + SIZE) & ~15ul)
+                     : "rbx", "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc",
+                       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8",
+                       "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#else
+    replace_there(&all);
+#endif
+    /* It comes back only after an error. */
+    free(stack);
+    return all.error;
+}
+
+/* The name of this program as Linux keeps it, in its last folder and with at most 15 letters. */
+static char program_name[16];
+
+static void name_program(const char *name) {
+    const char *last = strrchr(name, '/');
+    if (last && last[1]) name = last + 1;
+    size_t length = strlen(name);
+    /* The lists of our system have room for a few letters more. */
+    delta_call(FOREIGN, FOREIGN_NAME, (long)name, length, 0);
+    snprintf(program_name, sizeof program_name, "%s", name);
+}
+
+/* `prctl` with PR_SET_NAME and PR_GET_NAME. The list of processes shows the first thread; the others
+ * have the same name here. */
+long own_name(char *name, int set) {
+    char new[sizeof program_name] = {0};
+    if (!set) return memcpy(name, program_name, sizeof program_name), 0;
+    strncpy(new, name, sizeof new - 1);
+    if (delta_call(GET_TID, 0, 0, 0, 0) != getpid()) return 0;
+    memcpy(program_name, new, sizeof new);
+    return delta_call(FOREIGN, FOREIGN_NAME, (long)new, strlen(new), 0);
 }
 
 static int fail(const char *path, long error) {
@@ -320,7 +367,20 @@ static void prepare_system(void) {
     int mesa = wish && !strcmp(wish, "mesa");
     if (!getenv("LD_LIBRARY_PATH"))
         setenv("LD_LIBRARY_PATH", mesa ? OWN_FILES "/glx" : OWN_FILES "/glx:" OWN_FILES, 1);
+    if (!mesa) {
+        /* Prefer our GPU-accelerated OpenGL ES 2.0 + EGL backend on both Wayland and X11. */
+        setenv("GDK_GL", "gles", 0);
+        setenv("QT_OPENGL", "es2", 0);
+        setenv("QT_XCB_GL_INTEGRATION", "xcb_egl", 0);
+        setenv("SDL_RENDER_DRIVER", "opengles2", 0);
+    }
+    /* The questions of Debian's packages: without `whiptail` and `dialog` debconf complains in each of
+     * them that it cannot show windows, so it shall ask in plain text at once. */
+    if (has("/usr/share/debconf/confmodule") && !has("/usr/bin/whiptail") && !has("/usr/bin/dialog"))
+        setenv("DEBIAN_FRONTEND", "teletype", 0);
     /* Settings for our Bash, which would set the old PATH again. */
+    /* Firefox asks no server who draws the title bar. The desktop does. */
+    setenv("MOZ_GTK_TITLEBAR_DECORATION", "none", 0);
     unsetenv("BASH_ENV");
     unsetenv("ENV");
 }
@@ -381,15 +441,17 @@ int main(int count, char **arguments) {
     static char *full[] = {"linux", "/bin/sh", OWN_FILES "/debian-full", 0};
     /* The first package manager that the system has. */
 #define HAS "has() { command -v $1 > /dev/null; }\n"
+/* First what an update left behind that did not come to its end, else apt refuses to do more. */
+#define APT "if has apt-get; then dpkg --configure -a; apt-get update && apt-get -f install && apt-get "
 #define NONE "else echo 'linux: no known package manager is in this system' >&2; exit 1; fi\n"
-    static char update[] = HAS "if has apt-get; then apt-get update && apt-get dist-upgrade\n"
+    static char update[] = HAS APT "dist-upgrade\n"
                                "elif has apk; then apk upgrade -U\n"
                                "elif has dnf; then dnf upgrade\n"
                                "elif has pacman; then pacman -Syu\n"
                                "elif has zypper; then zypper dup\n"
                                "elif has xbps-install; then xbps-install -Su\n" NONE;
     static char mesa[] =
-        HAS "if has apt-get; then apt-get update && apt-get install libgl1 libgl1-mesa-dri libglx-mesa0"
+        HAS APT "install libgl1 libgl1-mesa-dri libglx-mesa0"
             " libegl1 libegl-mesa0 libgles2 libvulkan1 mesa-vulkan-drivers\n"
             "elif has apk; then apk add -U mesa-gl mesa-egl mesa-gles mesa-dri-gallium vulkan-loader"
             " mesa-vulkan-swrast\n"
@@ -397,7 +459,7 @@ int main(int count, char **arguments) {
             " mesa-vulkan-drivers\n"
             "elif has pacman; then pacman -S --needed mesa vulkan-swrast\n" NONE;
     struct loaded program, linker = {0};
-    char *shown = 0, *start = 0;
+    char *shown = 0, *start = 0, *script = 0;
     if (count > 3 && !strcmp(arguments[1], "-0")) {
         shown = arguments[2];
         arguments += 2, count -= 2;
@@ -407,7 +469,7 @@ int main(int count, char **arguments) {
         if (!option || (arguments[1][2] && option != '-')) return complain("one option at a time");
         arguments++, count--;
         if (option == '-' && !arguments[0][2]) break;
-        if (strchr("dwgc", option)) {
+        if (strchr("dwgcn", option)) {
             if (!value) return complain("an option needs a value");
             arguments++, count--;
         }
@@ -418,6 +480,7 @@ int main(int count, char **arguments) {
             setenv("LINUX_ROOT", value, 1);
             break;
         case 'w': start = value; break;
+        case 'n': script = value; break; /* from `replace` */
         case 'g':
             if (strcmp(value, "own") && strcmp(value, "mesa")) return complain("-g own or -g mesa");
             setenv("LINUX_GL", value, 1);
@@ -471,8 +534,11 @@ int main(int count, char **arguments) {
     check_user();
     /* From here on memory at any address can be used. */
     error = delta_call(FOREIGN, FOREIGN_HANDLER, (long)linux_entry, OWN_START, OWN_END);
+    if (!error) use_own_stack();
+    linux_watch_waiting();
     if (!error) error = load(program_path, ANYWHERE, &program);
     if (error) return fail(program_path, error);
+    name_program(script ? script : arguments[0][0] == '-' ? arguments[0] + 1 : arguments[0]);
     set_break(program.end);
     uintptr_t entry = program.entry;
     if (program.interpreter[0]) {
@@ -484,6 +550,7 @@ int main(int count, char **arguments) {
     }
     long stack = delta_call(VM_ALLOCATE, STACK_SIZE / PAGE, 0, 0, 0);
     if (stack < 0) return fail(program_path, stack);
+    first_stack = stack;
     uintptr_t top = fill_stack(stack + STACK_SIZE, count, arguments, &program, linker.base);
     __asm__ volatile("mov %0, %%rsp\n"
                      "xor %%edx, %%edx\n"

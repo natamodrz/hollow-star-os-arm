@@ -83,6 +83,8 @@ pub enum DeviceKind {
     /// Ports: command block, then control block.
     Ide,
     Ahci,
+    /// NVM Express (PCI class 01:08:02). Memory: BAR0 registers.
+    Nvme,
     /// Ports: mixer, then controller.
     Ac97,
     /// HD Audio.
@@ -92,6 +94,8 @@ pub enum DeviceKind {
     Ohci,
     Ehci,
     Xhci,
+    /// Intel LPSS Synopsys DesignWare I2C controller (for I2C-HID touchscreens/touchpads).
+    I2c,
     /// Disk image in memory.
     RamDisk,
     Screen(FramebufferInfo),

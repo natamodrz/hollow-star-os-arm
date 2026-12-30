@@ -14,11 +14,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_arch = "x86_64")]
 use delta_abi::signal::Frame;
 use delta_abi::{
-    FOREIGN_HANDLER, FOREIGN_MAP, FOREIGN_SWITCH, FOREIGN_THREAD_POINTER, FOREIGN_UNMAP,
-    FOREIGN_WAIT, FOREIGN_WAKE, errno,
+    FOREIGN_AREA, FOREIGN_CLOCK, FOREIGN_HANDLER, FOREIGN_MAP, FOREIGN_NAME, FOREIGN_PREFIX,
+    FOREIGN_STACK, FOREIGN_SWITCH, FOREIGN_THREAD_POINTER, FOREIGN_UNMAP, FOREIGN_WAIT,
+    FOREIGN_WAKE, PROCESS_NAME, errno, vm_prot,
 };
 
-use crate::arch::paging::USER_END;
+use crate::arch;
+use crate::arch::paging::{Access, SPACE_END, USER_END};
 use crate::irq;
 use crate::proc::{self, Current, user};
 use crate::sched::{self, MAX_THREADS, ThreadId};
@@ -31,15 +33,18 @@ pub struct Settings {
     handler: usize,
     /// Code that uses the system calls of the kernel.
     own: (usize, usize),
-    /// Base of `fs` on `x86_64`, with which C libraries find the variables of a thread.
-    pub thread_pointer: usize,
+    /// The stack of the handler, `0, 0` = that of the foreign code.
+    stack: (usize, usize),
+    /// Bases of `fs` and `gs` on `x86_64`. C libraries find the variables of a thread with the first.
+    pub thread_pointers: [usize; 2],
 }
 
 impl Settings {
     pub const NONE: Self = Self {
         handler: 0,
         own: (0, 0),
-        thread_pointer: 0,
+        stack: (0, 0),
+        thread_pointers: [0; 2],
     };
 
     pub fn is_used(&self) -> bool {
@@ -54,6 +59,18 @@ impl Settings {
             end: self.own.1,
         };
         (self.handler != 0 && !own.contains(&ip)).then_some(self.handler)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    /// Where the stack of the handler starts when foreign code calls with its stack at `sp`. A
+    /// signal handler of the program may run on ours, in the middle of a call.
+    pub fn stack_for(&self, sp: usize, red_zone: usize) -> usize {
+        let (start, end) = self.stack;
+        if end != 0 && !(start < sp && sp <= end) {
+            end
+        } else {
+            sp.wrapping_sub(red_zone)
+        }
     }
 }
 
@@ -99,16 +116,58 @@ pub fn control(me: Current, [what, a, b, c]: [usize; 4]) -> Result<usize, isize>
             }
         }
         FOREIGN_THREAD_POINTER => {
-            if a >= USER_END {
+            if a >= SPACE_END {
                 return Err(errno::EINVAL);
             }
-            settings.thread_pointer = a;
+            *settings.thread_pointers.get_mut(b).ok_or(errno::EINVAL)? = a;
             sched::set_foreign(settings);
         }
         FOREIGN_MAP => proc::vm_map_at(me, a, b)?,
-        FOREIGN_UNMAP => proc::vm_unmap(me, a, b)?,
+        FOREIGN_UNMAP => proc::vm_unmap(me, a, b, c != 0)?,
         FOREIGN_WAIT => wait(me, a, b as u32, c)?,
+        FOREIGN_AREA => {
+            let Some((area, access)) = me.space.next_area(a) else {
+                return Ok(0);
+            };
+            let rights = match access {
+                Access::Execute => vm_prot::RX,
+                Access::Turning => vm_prot::RWX,
+                Access::ReadOnly => vm_prot::RO,
+                _ => vm_prot::RW,
+            };
+            user::write_value(
+                me.space,
+                b,
+                &[area.start, area.end, rights].map(|n| n as u64),
+            )?;
+            return Ok(1);
+        }
+        FOREIGN_CLOCK => {
+            let address = arch::CLOCK_ADDRESS.ok_or(errno::ENOSYS)? as u64;
+            let halves = [address as u32, (address >> 32) as u32];
+            user::write_value(me.space, a, &halves)?;
+        }
         FOREIGN_WAKE => return Ok(wake(me.pid, a, b)),
+        FOREIGN_STACK => {
+            if a > b || b > SPACE_END {
+                return Err(errno::EINVAL);
+            }
+            settings.stack = (a, b);
+            sched::set_foreign(settings);
+        }
+        FOREIGN_NAME if !settings.is_used() => return Err(errno::EPERM),
+        FOREIGN_NAME => {
+            let mut name = [0; PROCESS_NAME];
+            let (prefix, rest) = name.split_at_mut(FOREIGN_PREFIX.len());
+            prefix.copy_from_slice(FOREIGN_PREFIX.as_bytes());
+            let rest = &mut rest[..b.min(PROCESS_NAME - FOREIGN_PREFIX.len())];
+            user::read(me.space, a, rest)?;
+            // It is shown in terminals, where other signs could be commands.
+            for byte in rest.iter_mut().filter(|b| !matches!(b, b' '..=b'~')) {
+                *byte = b'?';
+            }
+            proc::rename(me, name);
+        }
         _ => return Err(errno::EINVAL),
     }
     Ok(0)

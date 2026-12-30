@@ -4,6 +4,7 @@
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::ptr::{self, null_mut};
+use core::slice;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use libdelta::delta_abi::{
@@ -262,8 +263,12 @@ const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
 const MAP_SHARED: c_int = 0x01;
 const MAP_ANONYMOUS: c_int = 0x20;
-const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
-const MAX_MAPS: usize = 64;
+pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+const MAX_MAPS: usize = if cfg!(target_pointer_width = "64") {
+    512
+} else {
+    64
+};
 
 #[derive(Clone, Copy)]
 struct Map {
@@ -322,7 +327,7 @@ impl Mapped {
 }
 
 /// Number of new memory: without a name, or that called `name`.
-fn open_memory(name: &[u8], flags: u32) -> Result<u32, isize> {
+pub fn open_memory(name: &[u8], flags: u32) -> Result<u32, isize> {
     let mut data = [0; IPC_MAX_DATA];
     let len = 4 + name.len();
     data[..4].copy_from_slice(&flags.to_le_bytes());
@@ -330,6 +335,43 @@ fn open_memory(name: &[u8], flags: u32) -> Result<u32, isize> {
         .ok_or(code::EINVAL)?
         .copy_from_slice(name);
     pipe::call(MSG_MEMORY_OPEN, 0, &data[..len]).map(|reply| reply.flags)
+}
+
+/// New shared memory with `len` bytes, which `fill` writes.
+pub fn filled(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<u32, isize> {
+    let id = open_memory(&[], MEMORY_CREATE)?;
+    match size(id, Some(len as u64)).and_then(|_| Mapped::new(id, null_mut())) {
+        Ok((mapped, _)) => {
+            // SAFETY: the memory has `len` bytes and only this program knows it; the mapping ends
+            // after the last use.
+            unsafe {
+                fill(slice::from_raw_parts_mut(mapped.start, len));
+                mapped.end();
+            }
+            Ok(id)
+        }
+        Err(error) => {
+            pipe::close(id, false);
+            Err(error)
+        }
+    }
+}
+
+/// A copy of what is in shared memory, which this program then no longer uses.
+pub fn taken(id: u32) -> Option<&'static [u8]> {
+    let (mapped, len) = Mapped::new(id, null_mut()).ok()?;
+    let copy = malloc(len.max(1)).cast::<u8>();
+    // SAFETY: the memory and the copy have `len` bytes, and the mapping ends after the last use.
+    // The copy is never freed.
+    let copy = unsafe {
+        if !copy.is_null() {
+            copy.copy_from_nonoverlapping(mapped.start, len);
+        }
+        mapped.end();
+        (!copy.is_null()).then(|| slice::from_raw_parts(copy, len))
+    };
+    pipe::close(id, false);
+    copy
 }
 
 /// The size of shared memory, after changing it to `new` if given.
@@ -391,10 +433,7 @@ fn with_maps<T>(what: impl FnOnce(&mut [Option<Map>; MAX_MAPS]) -> T) -> T {
 
 /// The memory that the copy of this program maps too.
 fn shared_maps() -> impl Iterator<Item = u32> {
-    let maps = with_maps(|maps| *maps);
-    maps.into_iter()
-        .flatten()
-        .filter_map(|map| Some(map.memory?.id))
+    (0..MAX_MAPS).filter_map(|place| with_maps(|maps| Some(maps[place]?.memory?.id)))
 }
 
 /// Keeps shared memory for the copy, even if this program ends first.
@@ -452,7 +491,10 @@ fn sync_map(map: &Map) -> c_int {
     }
     let written = files::write(map.fd, map.ptr.cast(), map.len);
     let _ = files::lseek(map.fd, saved, 0);
-    if written < 0 { -1 } else { 0 }
+    if written < 0 {
+        return -1;
+    }
+    files::settle(map.fd).map_or_else(fail, |()| 0)
 }
 
 /// # Safety
@@ -555,7 +597,7 @@ fn keep(map: Map) -> Result<(), isize> {
 }
 
 /// Maps the shared memory `id`, or new memory that only copies of this program get (`fork`).
-fn map_shared(id: Option<u32>, length: usize, offset: i64) -> Result<*mut u8, isize> {
+pub fn map_shared(id: Option<u32>, length: usize, offset: i64) -> Result<*mut u8, isize> {
     let offset = usize::try_from(offset).map_err(|_| code::EINVAL)?;
     let end = offset.checked_add(length).ok_or(code::EINVAL)?;
     if !offset.is_multiple_of(PAGE) {

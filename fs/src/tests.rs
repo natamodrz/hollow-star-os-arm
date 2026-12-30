@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use crate::accounts;
 use crate::batch::Batch;
 use crate::deltafs::{self, DeltaFs, Grouped, ROLE_SYSTEM, ROLE_USER, Waiting, crc32};
 use crate::disk::{CACHE_BYTES, Cached, Disk, Error, LARGE_BYTES, Partition, Result, SECTOR, put};
@@ -209,6 +210,62 @@ fn fat32_writes_in_parts() {
     written_in_parts(&mut fs, &mut disk);
 }
 
+#[test]
+fn checksums_are_those_of_zip() {
+    assert_eq!(!crc32(!0, b"123456789"), 0xCBF4_3926);
+    let data = pattern(1000, 3);
+    let whole = crc32(!0, &data);
+    for i in 0..40 {
+        assert_eq!(crc32(crc32(!0, &data[..i]), &data[i..]), whole);
+    }
+    let slow = data.iter().fold(!0u32, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            crc >> 1 ^ (crc & 1) * 0xEDB8_8320
+        })
+    });
+    assert_eq!(slow, whole);
+}
+
+/// Small files one behind the other go to the disk together.
+#[test]
+fn deltafs_joins_small_writes() {
+    struct Counting(Ram, usize);
+    impl Disk for Counting {
+        fn sectors(&self) -> u64 {
+            self.0.sectors()
+        }
+        fn read(&mut self, lba: u64, data: &mut [u8]) -> Result<()> {
+            self.0.read(lba, data)
+        }
+        fn write(&mut self, lba: u64, data: &[u8]) -> Result<()> {
+            self.1 += 1;
+            self.0.write(lba, data)
+        }
+        fn flush(&mut self) -> Result<()> {
+            self.0.flush()
+        }
+    }
+    let mut disk = Counting(Ram::new(32), 0);
+    DeltaFs::format(&mut disk, ROLE_USER, "USER").unwrap();
+    let mut fs = grouped(&mut disk);
+    disk.1 = 0;
+    for i in 0..1000 {
+        fs.write(&mut disk, &format!("{i}"), &pattern(3000, i))
+            .unwrap();
+        let near = i.saturating_sub(5);
+        let last = content(&mut fs, &mut disk, &format!("{near}")).unwrap();
+        assert!(last == pattern(3000, near));
+    }
+    fs.sync(&mut disk).unwrap();
+    assert!(!fs.is_waiting());
+    assert!(disk.1 < 300, "{} writes", disk.1);
+    let mut fs = DeltaFs::mount(&mut disk).unwrap();
+    for i in 0..1000 {
+        let data = content(&mut fs, &mut disk, &format!("{i}")).unwrap();
+        assert!(data == pattern(3000, i), "{i}");
+    }
+}
+
 /// A folder with a whole music collection.
 #[test]
 fn deltafs_folder_holds_thousands_of_files() {
@@ -221,6 +278,98 @@ fn deltafs_folder_holds_thousands_of_files() {
             .unwrap();
     }
     assert_eq!(names(&mut fs, &mut disk, "music").len(), 3000);
+}
+
+/// More names than six parts can have when none is replaced: the pages of a manual in Linux systems.
+#[test]
+fn deltafs_folder_grows_without_a_limit() {
+    const NAMES: usize = 25_000;
+    // An inode for 16 KiB.
+    let mut disk = Ram::new(512);
+    DeltaFs::format(&mut disk, ROLE_USER, "USER").unwrap();
+    let mut fs = Grouped::new(
+        DeltaFs::mount(&mut disk).unwrap(),
+        Box::leak(Box::new(Waiting::EMPTY)),
+    );
+    let free = fs.free_bytes(&mut disk).unwrap();
+    let mut all: Vec<_> = (0..NAMES).map(|i| format!("page {i}")).collect();
+    for part in all.chunks(500) {
+        let mut steps = Steps::default();
+        steps.add(BATCH_MAKE_DIR, "man", &[]);
+        for name in part {
+            steps.add(BATCH_WRITE, &format!("man/{name}"), name.as_bytes());
+        }
+        steps.run(&mut fs, &mut disk).unwrap();
+    }
+    // Files that are renamed in a full folder, which grows with them.
+    for i in 0..3000 {
+        let new = format!("new {i}");
+        fs.rename(&mut disk, &format!("man/{}", all[i]), &format!("man/{new}"))
+            .unwrap();
+        all[i] = new;
+        fs.write(&mut disk, &format!("man/more {i}"), b"").unwrap();
+        all.push(format!("more {i}"));
+    }
+    fs.sync(&mut disk).unwrap();
+    let mut fs = DeltaFs::mount(&mut disk).unwrap();
+    let mut found = names(&mut fs, &mut disk, "man");
+    found.sort();
+    let mut wanted = all.clone();
+    wanted.sort();
+    assert!(found == wanted, "{} of {}", found.len(), wanted.len());
+    for i in (3000..NAMES).step_by(97) {
+        let page = content(&mut fs, &mut disk, &format!("man/{}", all[i])).unwrap();
+        assert_eq!(page, all[i].as_bytes());
+    }
+    // Every block of an old part became free again.
+    let mut fs = Grouped::new(fs, Box::leak(Box::new(Waiting::EMPTY)));
+    for part in all.chunks(500) {
+        let mut steps = Steps::default();
+        for name in part {
+            steps.add(BATCH_REMOVE, &format!("man/{name}"), &[]);
+        }
+        steps.run(&mut fs, &mut disk).unwrap();
+    }
+    fs.remove(&mut disk, "man").unwrap();
+    fs.sync(&mut disk).unwrap();
+    assert_eq!(fs.free_bytes(&mut disk).unwrap(), free);
+}
+
+/// A power failure while the last part of a folder is replaced by a larger one loses no name.
+#[test]
+fn deltafs_folder_grows_safely() {
+    const FULL: usize = 7776;
+    let mut disk = Ram::new(160);
+    DeltaFs::format(&mut disk, ROLE_USER, "USER").unwrap();
+    let mut fs = DeltaFs::mount(&mut disk).unwrap();
+    for part in (0..FULL).collect::<Vec<_>>().chunks(500) {
+        let mut steps = Steps::default();
+        steps.add(BATCH_MAKE_DIR, "d", &[]);
+        for i in part {
+            steps.add(BATCH_WRITE, &format!("d/{i}"), &[]);
+        }
+        steps.run(&mut fs, &mut disk).unwrap();
+    }
+    // The 5184 sectors of the new part, and then each write of the change itself.
+    let powers = (0..5100).step_by(600).chain(5100..);
+    let mut grown = false;
+    for power in powers {
+        let mut disk = disk.clone();
+        disk.power = Some(power);
+        let mut broken = fs;
+        let done = broken.rename(&mut disk, "d/7775", "d/last").is_ok();
+        disk.power = None;
+        let mut fs = DeltaFs::mount(&mut disk).unwrap();
+        let all = names(&mut fs, &mut disk, "d");
+        assert_eq!(all.len(), FULL);
+        let has = |name: &str| all.iter().any(|n| n == name);
+        assert!(has("0") && has("7774") && has("7775") != has("last"));
+        grown |= has("last");
+        if done {
+            assert!(grown);
+            break;
+        }
+    }
 }
 
 #[test]
@@ -738,18 +887,22 @@ fn survives_power_failure(seed: usize) {
     let free = fs.free_bytes(&mut disk).unwrap();
     let (mut random, mut model) = (Random(seed), Tree::new());
     let mut lost = 0;
-    for round in 0..40 {
+    for round in 0..120 {
         let mut broken = Forgetful {
             now: disk.clone(),
             disk,
             pending: Vec::new(),
-            left: random.below(300),
+            left: random.below(120),
         };
         let mut fs = grouped(&mut broken);
         let mut states = vec![model.clone()];
         loop {
-            if random.below(60) == 0 && fs.sync(&mut broken).is_ok() {
-                states.drain(..states.len() - 1);
+            if random.below(60) == 0 {
+                match fs.sync(&mut broken) {
+                    Ok(()) => drop(states.drain(..states.len() - 1)),
+                    // What waited may be lost.
+                    Err(_) => break,
+                }
             }
             let mut next = states.last().unwrap().clone();
             match random_step(&mut fs, &mut broken, &mut next, &mut random) {
@@ -774,7 +927,7 @@ fn survives_power_failure(seed: usize) {
         lost += usize::from(states.last() != Some(&model));
     }
     // Otherwise this test has shown nothing.
-    assert!(lost > 20, "{lost}");
+    assert!(lost > 30, "{lost}");
 }
 
 /// Many small files need few entries of the journal.
@@ -919,13 +1072,71 @@ fn one_tree_for_all_partitions() {
     assert_eq!(mounts[0], (b'b', true));
 }
 
+/// A hash of passwords for tests.
+fn quick(salt: &accounts::Salt, password: &str) -> Option<accounts::Hash> {
+    let all = [&salt[..], b"quick", password.as_bytes()].concat();
+    Some(crate::sha256::digest(&all))
+}
+
+fn line(name: &str, admin: bool, password: &str, seed: u64) -> accounts::Line {
+    accounts::line(name, admin, password, seed, &mut quick).unwrap()
+}
+
+/// `ola` with the password `tajne hasło`, as version 0.7.186 wrote it.
+const OLD: &str = "ola:admin:2d711642b726b04401627ca9fbac32f5:\
+    7e1b1479377aced9f3bd236bb2b222914aa4ef4a362f221d235e7eb8e5bf59b5";
+
+#[test]
+fn old_hashes_get_new_ones() {
+    let mut vfs = Vfs::mount([Some(partitioned()), None, None, None]);
+    let file = format!("ewa:user::\n{OLD}\n");
+    vfs.write(accounts::FILE, file.as_bytes()).unwrap();
+    vfs.make_dir("/user/ola").unwrap();
+    let text = |vfs: &mut Vfs<_>, path| {
+        let mut out = [0; 1000];
+        let len = vfs.read(path, 0, &mut out).unwrap();
+        String::from_utf8(out[..len].to_vec()).unwrap()
+    };
+    let wrong = vfs.log_in("ola", "tajne haslo", &mut |_, _| panic!("not needed"));
+    assert_eq!(wrong, Err(Error::Denied));
+    // Nothing changes until the new hash is known.
+    let later = vfs.log_in("ola", "tajne hasło", &mut |_, _| None);
+    assert_eq!((later, vfs.session_user()), (Err(Error::Later), 0));
+    assert_eq!(text(&mut vfs, accounts::FILE), file);
+    vfs.check_password("ola", "tajne hasło", &mut quick)
+        .unwrap();
+    assert_eq!(vfs.session_user(), 0);
+    let new = text(&mut vfs, accounts::FILE);
+    assert!(new.starts_with("ewa:user::\nola:admin:") && !new.contains(OLD));
+    assert!(new.ends_with(":argon2id,m=7168,t=5,p=1\n"));
+    vfs.log_in("ola", "tajne hasło", &mut quick).unwrap();
+    assert_eq!(text(&mut vfs, accounts::FILE), new);
+    let wrong = vfs.log_in("ola", "tajne haslo", &mut quick);
+    assert_eq!(wrong, Err(Error::Denied));
+
+    // Programs see the accounts, but neither hashes nor the file.
+    assert_eq!(text(&mut vfs, accounts::LIST), "ewa:user::\nola:admin:*:\n");
+    let mut out = [0; 1000];
+    let len = vfs.list("/user", &mut out).unwrap();
+    let list = String::from_utf8(out[..len].to_vec()).unwrap();
+    assert!(list.contains("ola") && !list.contains("accounts"));
+    // The list does not open an account, and a damaged line is not the same as none.
+    let ola = accounts::find("ola:admin:*:", "ola").unwrap();
+    assert!(ola.has_password());
+    for password in ["", "*", "tajne hasło"] {
+        assert_eq!(ola.check(password, &mut quick), Some(false));
+    }
+    vfs.write(accounts::FILE, b"ola:admin:12:34\n").unwrap();
+    assert_eq!(text(&mut vfs, accounts::LIST), "?\n");
+}
+
 #[test]
 fn several_accounts_stay_logged_in() {
     use crate::accounts::{Caller, Change, Refusal};
 
     let mut vfs = Vfs::mount([Some(partitioned()), None, None, None]);
-    let ola = crate::accounts::line("ola", true, "pies", 1);
-    let jan = crate::accounts::line("jan", false, "", 2);
+    let ola = line("ola", true, "pies", 1);
+    let jan = line("jan", false, "", 2);
     let file = [ola.as_bytes(), b"\n", jan.as_bytes(), b"\n"].concat();
     vfs.write("/user/accounts", &file).unwrap();
     for name in ["ola", "jan"] {
@@ -939,27 +1150,27 @@ fn several_accounts_stay_logged_in() {
         let len = vfs.read("/user/who", 0, &mut out).ok()?;
         Some(String::from_utf8(out[..len].to_vec()).unwrap())
     };
-    vfs.log_in("ola", "pies").unwrap();
+    vfs.log_in("ola", "pies", &mut quick).unwrap();
     vfs.lock();
     assert_eq!(who(&mut vfs, 0), None);
     // The programs of a locked account go on in its folder.
     assert_eq!(who(&mut vfs, 1000).as_deref(), Some("ola"));
     vfs.select(0);
-    assert_eq!(vfs.log_in("ola", "kot"), Err(Error::Denied));
-    vfs.log_in("jan", "").unwrap();
+    assert_eq!(vfs.log_in("ola", "kot", &mut quick), Err(Error::Denied));
+    vfs.log_in("jan", "", &mut quick).unwrap();
     assert_eq!(vfs.session_user(), 1001);
     assert_eq!(who(&mut vfs, 0).as_deref(), Some("jan"));
     assert_eq!(who(&mut vfs, 1000).as_deref(), Some("ola"));
     assert!(matches!(vfs.caller(1000), Caller::Account(s) if s.admin));
     assert!(matches!(vfs.caller(1001), Caller::Account(s) if !s.admin));
     vfs.select(1000);
-    let remove = vfs.change_account("jan", Change::Remove, 1);
+    let remove = vfs.change_account("jan", Change::Remove, 1, &mut quick);
     assert_eq!(remove, Err(Error::Refused(Refusal::LoggedIn)));
     vfs.select(0);
-    vfs.log_in("", "").unwrap();
+    vfs.log_in("", "", &mut quick).unwrap();
     assert_eq!(vfs.caller(1001), Caller::Nobody);
     // Back to the programs from before.
-    vfs.log_in("ola", "pies").unwrap();
+    vfs.log_in("ola", "pies", &mut quick).unwrap();
     assert_eq!(vfs.session_user(), 1000);
     vfs.log_out_all();
     assert_eq!(vfs.caller(1000), Caller::Nobody);
@@ -969,17 +1180,17 @@ fn several_accounts_stay_logged_in() {
 #[test]
 fn user_is_the_folder_of_the_account_that_logged_in() {
     let mut vfs = Vfs::mount([Some(partitioned()), None, None, None]);
-    let line = crate::accounts::line("ola", false, "pies", 1);
+    let line = line("ola", false, "pies", 1);
     vfs.write("/user/accounts", &[line.as_bytes(), b"\n"].concat())
         .unwrap();
     vfs.make_dir("/user/apps").unwrap();
     vfs.make_dir("/user/config").unwrap();
     vfs.write("/user/config/os.cfg", b"lang=pl\n").unwrap();
-    assert_eq!(vfs.log_in("ola", "pies"), Err(Error::NotFound));
+    assert_eq!(vfs.log_in("ola", "pies", &mut quick), Err(Error::NotFound));
     vfs.make_dir("/user/ola").unwrap();
-    assert_eq!(vfs.log_in("ola", "kot"), Err(Error::Denied));
-    assert_eq!(vfs.log_in("ala", ""), Err(Error::NotFound));
-    vfs.log_in("ola", "pies").unwrap();
+    assert_eq!(vfs.log_in("ola", "kot", &mut quick), Err(Error::Denied));
+    assert_eq!(vfs.log_in("ala", "", &mut quick), Err(Error::NotFound));
+    vfs.log_in("ola", "pies", &mut quick).unwrap();
     // Each login gives the programs of the account a new number.
     assert_eq!(vfs.session_user(), crate::FIRST_USER);
     assert_eq!(vfs.caller(0), crate::accounts::Caller::System);
@@ -999,16 +1210,13 @@ fn user_is_the_folder_of_the_account_that_logged_in() {
     vfs.write("/user/apps/x", b"1").unwrap();
     let len = vfs.list("/user", &mut out).unwrap();
     let names = str::from_utf8(&out[..len]).unwrap();
-    assert_eq!(
-        names,
-        "[DIR]  ola/\n[FILE] accounts (107 B)\n[DIR]  apps/\n"
-    );
+    assert_eq!(names, "[DIR]  ola/\n[DIR]  apps/\n");
     let len = vfs.list("/user/ola", &mut out).unwrap();
     assert_eq!(&out[..len], b"[DIR]  config/\n");
     assert_eq!(vfs.read("/user/ola/config/os.cfg", 0, &mut out), Ok(8));
     assert_eq!(&out[..8], b"lang=en\n");
 
-    vfs.log_in("", "").unwrap();
+    vfs.log_in("", "", &mut quick).unwrap();
     assert_eq!(vfs.caller(1000), crate::accounts::Caller::Nobody);
     assert_eq!(vfs.read("/proc/session", 0, &mut out), Ok(0));
     assert_eq!(vfs.read("/user/config/os.cfg", 0, &mut out), Ok(8));
@@ -1026,28 +1234,30 @@ fn accounts_are_added_and_removed_with_their_folders() {
     let add = |admin, password| Change::Add { admin, password };
     // Nobody is logged in: only the first administrator can be made.
     assert_eq!(
-        vfs.change_account("ola", add(false, ""), 1),
+        vfs.change_account("ola", add(false, ""), 1, &mut quick),
         Err(Error::Refused(Refusal::NotAllowed))
     );
-    vfs.change_account("ola", add(true, "pies"), 1).unwrap();
+    vfs.change_account("ola", add(true, "pies"), 1, &mut quick)
+        .unwrap();
     assert_eq!(
-        vfs.change_account("jan", add(false, ""), 2),
+        vfs.change_account("jan", add(false, ""), 2, &mut quick),
         Err(Error::Refused(Refusal::NotAllowed))
     );
     let mut out = [0; 400];
     assert_eq!(vfs.read("/user/ola/config/os.cfg", 0, &mut out), Ok(8));
     assert!(vfs.stat("/user/ola/desktop").unwrap().is_dir);
 
-    vfs.log_in("ola", "pies").unwrap();
+    vfs.log_in("ola", "pies", &mut quick).unwrap();
     vfs.write("/user/config/os.cfg", b"lang=en\nvol=30\n")
         .unwrap();
-    vfs.change_account("jan", add(false, ""), 2).unwrap();
+    vfs.change_account("jan", add(false, ""), 2, &mut quick)
+        .unwrap();
     assert_eq!(
-        vfs.change_account("jan", add(false, ""), 3),
+        vfs.change_account("jan", add(false, ""), 3, &mut quick),
         Err(Error::Refused(Refusal::Exists))
     );
     assert_eq!(
-        vfs.change_account("Bad", add(false, ""), 3),
+        vfs.change_account("Bad", add(false, ""), 3, &mut quick),
         Err(Error::Refused(Refusal::BadName))
     );
     // The new account starts with the settings of the one who made it.
@@ -1061,36 +1271,39 @@ fn accounts_are_added_and_removed_with_their_folders() {
     assert!(vfs.stat("/user/ola/desktop/a.txt").is_ok());
 
     assert_eq!(
-        vfs.change_account("ola", Change::Remove, 4),
+        vfs.change_account("ola", Change::Remove, 4, &mut quick),
         Err(Error::Refused(Refusal::Yourself))
     );
     assert_eq!(
-        vfs.change_account("ola", Change::Kind { admin: false }, 4),
+        vfs.change_account("ola", Change::Kind { admin: false }, 4, &mut quick),
         Err(Error::Refused(Refusal::Yourself))
     );
-    vfs.change_account("jan", Change::Kind { admin: true }, 4)
+    vfs.change_account("jan", Change::Kind { admin: true }, 4, &mut quick)
         .unwrap();
-    vfs.change_account("jan", Change::Remove, 5).unwrap();
+    vfs.change_account("jan", Change::Remove, 5, &mut quick)
+        .unwrap();
     assert_eq!(vfs.stat("/user/jan"), Err(Error::NotFound));
     assert!(vfs.stat("/user/trash/jan/desktop/note.txt").is_ok());
     assert!(vfs.stat("/user/ola/trash/jan/config/os.cfg").is_ok());
 
     // A second account of the same name goes to the Trash beside the first.
-    vfs.change_account("jan", add(false, "x"), 6).unwrap();
-    vfs.change_account("jan", Change::Remove, 7).unwrap();
+    vfs.change_account("jan", add(false, "x"), 6, &mut quick)
+        .unwrap();
+    vfs.change_account("jan", Change::Remove, 7, &mut quick)
+        .unwrap();
     assert!(vfs.stat("/user/trash/jan-1").is_ok());
 
     // Passwords: the own one only with the old one.
     let password = |old, new| Change::Password { old, new };
     assert_eq!(
-        vfs.change_account("ola", password("kot", "mysz"), 8),
+        vfs.change_account("ola", password("kot", "mysz"), 8, &mut quick),
         Err(Error::Refused(Refusal::WrongPassword))
     );
-    vfs.change_account("ola", password("pies", "mysz"), 8)
+    vfs.change_account("ola", password("pies", "mysz"), 8, &mut quick)
         .unwrap();
-    vfs.log_in("", "").unwrap();
-    assert_eq!(vfs.log_in("ola", "pies"), Err(Error::Denied));
-    vfs.log_in("ola", "mysz").unwrap();
+    vfs.log_in("", "", &mut quick).unwrap();
+    assert_eq!(vfs.log_in("ola", "pies", &mut quick), Err(Error::Denied));
+    vfs.log_in("ola", "mysz", &mut quick).unwrap();
 }
 
 #[test]
@@ -1651,7 +1864,56 @@ fn finds_partitions_of_a_gpt() {
     (sector[160], sector[168]) = (50, 99);
     disk.write(2, &sector).unwrap();
     let expected = [Some((crate::PARTITION_FAT32, 50, 50)), None, None, None];
-    assert_eq!(crate::partitions(&mut disk), expected);
+    assert_eq!(&crate::partitions(&mut disk)[..4], &expected);
+}
+
+#[test]
+fn gpt_dual_boot_esp_and_many_partitions() {
+    let mut disk = Ram::new(200);
+    let mut sector = [0; SECTOR];
+    sector[450] = 0xEE;
+    sector[510..512].copy_from_slice(&0xAA55u16.to_le_bytes());
+    disk.write(0, &sector).unwrap();
+
+    let mut hdr = [0; SECTOR];
+    hdr[..8].copy_from_slice(b"EFI PART");
+    hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+    hdr[80..84].copy_from_slice(&8u32.to_le_bytes());
+    hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+    disk.write(1, &hdr).unwrap();
+
+    // Sector 2: 4 entries (ESP + 3 Linux partitions)
+    let efi = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11];
+    let linux = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47];
+    let mut s2 = [0; SECTOR];
+    s2[0..8].copy_from_slice(&efi);
+    s2[32..40].copy_from_slice(&10u64.to_le_bytes());
+    s2[40..48].copy_from_slice(&19u64.to_le_bytes());
+    for i in 1..4usize {
+        let base = i * 128;
+        s2[base..base + 8].copy_from_slice(&linux);
+        let st = (20 + (i as u64 - 1) * 10) as u64;
+        s2[base + 32..base + 40].copy_from_slice(&st.to_le_bytes());
+        s2[base + 40..base + 48].copy_from_slice(&(st + 9).to_le_bytes());
+    }
+    disk.write(2, &s2).unwrap();
+
+    // Sector 3: 2 DeltaFS partitions (5th and 6th partitions on the GPT disk!)
+    let mut s3 = [0; SECTOR];
+    for i in 0..2usize {
+        let base = i * 128;
+        s3[base..base + 16].copy_from_slice(&crate::table::GPT_DELTAFS);
+        let st = (60 + i as u64 * 20) as u64;
+        s3[base + 32..base + 40].copy_from_slice(&st.to_le_bytes());
+        s3[base + 40..base + 48].copy_from_slice(&(st + 19).to_le_bytes());
+    }
+    disk.write(3, &s3).unwrap();
+
+    let found = crate::partitions(&mut disk);
+    assert_eq!(found[0], Some((crate::PARTITION_FAT32, 10, 10)));
+    assert_eq!(found[4], Some((crate::PARTITION_DELTAFS, 60, 20)));
+    assert_eq!(found[5], Some((crate::PARTITION_DELTAFS, 80, 20)));
+    assert!(found[6].is_none());
 }
 
 mod install {
@@ -1720,8 +1982,8 @@ mod install {
         install(&mut disk, &again, &grub).unwrap();
         let kinds = partitions(&mut disk).map(|p| p.map(|p| p.0));
         assert_eq!(
-            kinds,
-            [
+            &kinds[..4],
+            &[
                 Some(PARTITION_FAT32),
                 Some(PARTITION_FAT32),
                 Some(PARTITION_DELTAFS),
@@ -1825,8 +2087,8 @@ mod install {
 
         let kinds = partitions(&mut disk).map(|p| p.map(|p| p.0));
         assert_eq!(
-            kinds,
-            [
+            &kinds[..4],
+            &[
                 Some(PARTITION_FAT32),
                 Some(PARTITION_DELTAFS),
                 Some(PARTITION_DELTAFS),
@@ -2026,12 +2288,17 @@ mod install {
 }
 
 mod accounts_tests {
+    use super::{line, quick};
     use crate::accounts::{self, Account, Names, Session};
+
+    fn opens(account: &Account, password: &str) -> bool {
+        account.check(password, &mut quick).unwrap()
+    }
 
     #[test]
     fn passwords_open_only_their_account() {
-        let first = accounts::line("ola", true, "tajne hasło", 7);
-        let second = accounts::line("jan", false, "", 8);
+        let first = line("ola", true, "tajne hasło", 7);
+        let second = line("jan", false, "", 8);
         let mut text = [0; 512];
         let len = accounts::change("", "ola", Some(&first), &mut text);
         let file = String::from_utf8(text[..len].to_vec()).unwrap();
@@ -2039,12 +2306,12 @@ mod accounts_tests {
         let file = String::from_utf8(text[..len].to_vec()).unwrap();
         let ola = accounts::find(&file, "ola").unwrap();
         assert!(ola.admin && ola.has_password());
-        assert!(ola.check("tajne hasło"));
-        assert!(!ola.check("tajne haslo") && !ola.check(""));
+        assert!(opens(&ola, "tajne hasło"));
+        assert!(!opens(&ola, "tajne haslo") && !opens(&ola, ""));
         let jan = accounts::find(&file, "jan").unwrap();
-        assert!(!jan.admin && !jan.has_password() && jan.check("") && !jan.check("x"));
+        assert!(!jan.admin && !jan.has_password() && opens(&jan, "") && !opens(&jan, "x"));
         // The same password has another hash with another salt.
-        let again = accounts::line("ola", true, "tajne hasło", 9);
+        let again = line("ola", true, "tajne hasło", 9);
         assert_ne!(again.as_str(), first.as_str());
         // Removing one keeps the other.
         let len = accounts::change(&file, "ola", None, &mut text);
@@ -2057,7 +2324,7 @@ mod accounts_tests {
 
     #[test]
     fn only_the_first_administrator_opens_the_console() {
-        use accounts::{ConsoleRefusal, Guard, line, opens_console};
+        use accounts::{ConsoleRefusal, Guard, opens_console};
         let file = |all: &[(&str, bool, &str)]| {
             let lines = all.iter().map(|(name, admin, password)| {
                 format!("{}\n", line(name, *admin, password, 7).as_str())
@@ -2065,18 +2332,21 @@ mod accounts_tests {
             lines.collect::<String>()
         };
         let both = file(&[("ola", true, "tajne"), ("jan", true, "inne")]);
-        assert_eq!(opens_console(&both, false, "ola", "tajne"), Ok(()));
+        assert_eq!(
+            opens_console(&both, false, "ola", "tajne", &mut quick),
+            Ok(())
+        );
         for (name, password) in [("ola", ""), ("ola", "inne"), ("jan", "inne"), ("ewa", "")] {
-            let answer = opens_console(&both, true, name, password);
+            let answer = opens_console(&both, true, name, password, &mut quick);
             assert_eq!(answer, Err(ConsoleRefusal::Wrong));
         }
         let empty = file(&[("ola", true, "")]);
-        let answer = opens_console(&empty, true, "ola", "");
+        let answer = opens_console(&empty, true, "ola", "", &mut quick);
         assert_eq!(answer, Err(ConsoleRefusal::NoPassword));
         // Without accounts only the system comes in, and not when the file is damaged.
-        assert_eq!(opens_console("", true, "", ""), Ok(()));
+        assert_eq!(opens_console("", true, "", "", &mut quick), Ok(()));
         for (text, system) in [("", false), (&*both, true), ("??", true)] {
-            let answer = opens_console(text, system, "", "");
+            let answer = opens_console(text, system, "", "", &mut quick);
             assert_eq!(answer, Err(ConsoleRefusal::NeedsName));
         }
 
@@ -2101,7 +2371,15 @@ mod accounts_tests {
         let mut file = String::new();
         let mut run = |file: &mut String, me: Option<(&str, bool)>, name, change| {
             let session = me.and_then(|(n, a)| Session::new(n, a));
-            let len = apply(file, session.as_ref(), name, change, 5, &mut out)?;
+            let len = apply(
+                file,
+                session.as_ref(),
+                name,
+                change,
+                5,
+                &mut out,
+                &mut quick,
+            )?;
             *file = String::from_utf8(out[..len].to_vec()).unwrap();
             Ok::<(), Refusal>(())
         };
@@ -2134,7 +2412,7 @@ mod accounts_tests {
             Change::Password { old: "b", new: "c" },
         )
         .unwrap();
-        assert!(accounts::find(&file, "jan").unwrap().check("c"));
+        assert!(opens(&accounts::find(&file, "jan").unwrap(), "c"));
         // An administrator sets a forgotten password without the old one.
         run(
             &mut file,
@@ -2143,11 +2421,11 @@ mod accounts_tests {
             Change::Password { old: "", new: "d" },
         )
         .unwrap();
-        assert!(accounts::find(&file, "jan").unwrap().check("d"));
+        assert!(opens(&accounts::find(&file, "jan").unwrap(), "d"));
         // The kind changes, the password stays.
         run(&mut file, ola, "jan", Change::Kind { admin: true }).unwrap();
         let account = accounts::find(&file, "jan").unwrap();
-        assert!(account.admin && account.check("d"));
+        assert!(account.admin && opens(&account, "d"));
         // Nobody else changes the first administrator.
         let jan = Some(("jan", true));
         for change in [
@@ -2157,7 +2435,7 @@ mod accounts_tests {
         ] {
             assert_eq!(run(&mut file, jan, "ola", change), Err(Refusal::Head));
         }
-        assert!(accounts::find(&file, "ola").unwrap().check("a"));
+        assert!(opens(&accounts::find(&file, "ola").unwrap(), "a"));
         assert_eq!(
             run(
                 &mut file,
@@ -2197,16 +2475,18 @@ mod accounts_tests {
             assert!(may(caller, "/system/apps/Paint.hsapp/exec", Access::Read));
             assert!(may(caller, "/user/config/os.cfg", Access::Write));
             assert!(may(caller, "/user/apps/x", Access::Write));
-            assert!(may(caller, "/user/accounts", Access::Read));
             assert!(may(caller, "/user/linux/bin/sh", Access::Read));
             assert!(may(caller, "/disk1/a", Access::Write));
         }
         assert!(!may(&jan, "/user/linux/bin/sh", Access::Write));
         assert!(!may(&jan, "/user/linux-systems/a/bin/sh", Access::Write));
         assert!(may(&ola, "/user/linux/bin/sh", Access::Write));
-        // It holds memory of all programs.
-        assert!(!may(&ola, accounts::SWAP, Access::Read));
-        assert!(may(&Caller::System, accounts::SWAP, Access::Write));
+        // Memory of all programs, and what is needed to guess passwords.
+        for path in [accounts::SWAP, accounts::FILE, "/user//./accounts"] {
+            assert!(!may(&ola, path, Access::Read) && !may(&jan, path, Access::Read));
+            assert!(may(&Caller::System, path, Access::Write));
+        }
+        assert!(may(&jan, accounts::LIST, Access::Read));
         assert!(!may(&jan, "/system/apps/x", Access::Write));
         assert!(!may(&jan, "system//apps", Access::Write));
         assert!(may(&ola, "/system/apps/x", Access::Write));
@@ -2387,6 +2667,21 @@ fn special_characters_in_filenames() {
 /// Two programs: `init` of the system, and `bash` of a user with arguments.
 struct MadeUp;
 
+/// Programs made for Linux, one of them a script.
+const FOREIGN: [(u32, &str, &[u8]); 3] = [
+    (
+        50,
+        "linux-firefox-esr",
+        b"linux\0-0\0/usr/bin/firefox-esr\0/user/linux/usr/bin/firefox-esr\0--new\0\0A=1\0\0",
+    ),
+    (
+        51,
+        "linux-a-script-with-a-na",
+        b"linux\0-n\0/bin/a-script-with-a-name\0/bin/sh\0/bin/a-script-with-a-name\0x\0\0\0",
+    ),
+    (52, "linux-bash", b"linux\0-c\0ls\0\0\0"),
+];
+
 const START: &[u8] = b"bash\0-c\0ls -l\0\0HOME=/user/ola\0TERM=xterm\0\0";
 
 impl proc::Kernel for MadeUp {
@@ -2418,7 +2713,14 @@ impl proc::Kernel for MadeUp {
                 start[..len].copy_from_slice(&START[..len]);
                 Some((status, len))
             }
-            _ => None,
+            _ => {
+                let (_, name, text) = FOREIGN.iter().find(|(number, ..)| *number == pid)?;
+                status.name[..name.len()].copy_from_slice(name.as_bytes());
+                status.name_len = name.len() as u8;
+                let len = text.len().min(start.len());
+                start[..len].copy_from_slice(&text[..len]);
+                Some((status, len))
+            }
         }
     }
 
@@ -2562,4 +2864,295 @@ fn proc_looks_as_on_linux() {
     assert_eq!(read(&mut vfs, "/proc/40/task/1/comm"), Err(Error::NotFound));
     assert_eq!(vfs.list("/proc/41/task", &mut out), Err(Error::NotFound));
     assert_eq!(vfs.list("/proc/uptime", &mut out), Err(Error::NotDir));
+}
+
+#[test]
+fn proc_names_programs_for_linux() {
+    let mut vfs = Vfs::mount([const { None::<Ram> }; 4]);
+    vfs.set_kernel(&MadeUp);
+    let mut read = |reader: u32, path: &str| {
+        vfs.set_reader(proc::Reader {
+            pid: reader,
+            user: 1000,
+        });
+        let mut out = [0; 4096];
+        let len = vfs.read(path, 0, &mut out).unwrap();
+        String::from_utf8(out[..len].to_vec()).unwrap()
+    };
+    // Our programs see at once that they are for Linux, and those for Linux the names from there.
+    assert_eq!(read(40, "/proc/50/comm"), "linux-firefox-esr\n");
+    assert_eq!(read(52, "/proc/50/comm"), "firefox-esr\n");
+    assert_eq!(read(51, "/proc/self/comm"), "a-script-with-a\n");
+    assert!(read(40, "/proc/50/stat").starts_with("50 (linux-firefox-esr) S "));
+    assert!(read(52, "/proc/50/stat").starts_with("50 (firefox-esr) S "));
+    assert_eq!(read(52, "/proc/40/comm"), "bash\n");
+    // Nobody sees how `lin-compat` starts them.
+    let lines = [
+        (40, 50, "linux-firefox-esr\0--new\0"),
+        (52, 50, "/usr/bin/firefox-esr\0--new\0"),
+        (
+            40,
+            51,
+            "linux-a-script-with-a-na\0/bin/a-script-with-a-name\0x\0",
+        ),
+        (52, 51, "/bin/sh\0/bin/a-script-with-a-name\0x\0"),
+        (40, 52, "linux-bash\0-c\0ls\0"),
+        (52, 52, "bash\0-c\0ls\0"),
+    ];
+    for (reader, pid, line) in lines {
+        assert_eq!(read(reader, &format!("/proc/{pid}/cmdline")), line);
+    }
+}
+
+/// Compares a file that changes bit by bit with the same changes in memory.
+fn changes_bit_by_bit(fs: &mut dyn FileSystem, disk: &mut dyn Disk) {
+    let free = fs.free_bytes(disk).unwrap();
+    fs.write(disk, "old", &[9; 70_000]).unwrap();
+    fs.remove(disk, "old").unwrap();
+    fs.write(disk, "file", b"").unwrap();
+    let mut wanted = Vec::new();
+    let mut random = 1u32;
+    let mut next = |most: usize| {
+        random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (random >> 8) as usize % most
+    };
+    for step in 0..400 {
+        // The end most of the time, and sizes around those of blocks.
+        let offset = match step % 3 {
+            0 => next(wanted.len() + 1),
+            _ => wanted.len(),
+        };
+        let len = match step % 4 {
+            0 => next(5),
+            1 => 4096 - offset % 4096 + next(3) * 4096,
+            2 => next(40_000),
+            _ => next(4096),
+        };
+        let data = pattern(len, step);
+        fs.modify(disk, "file", offset as u64, &data).unwrap();
+        let end = wanted.len().max(offset + len);
+        wanted.resize(end, 0);
+        wanted[offset..offset + len].copy_from_slice(&data);
+        if step % 50 == 49 {
+            let len = next(wanted.len());
+            wanted.truncate(len);
+            fs.shorten(disk, "file", len as u64).unwrap();
+        }
+        if step % 7 == 0 {
+            // In the way, so that the file cannot just grow where it is.
+            fs.write(disk, &format!("other {step}"), &pattern(5000, step))
+                .unwrap();
+        }
+        assert_eq!(fs.stat(disk, "file").unwrap().size, wanted.len() as u64);
+        if step % 10 == 0 {
+            assert!(
+                content(fs, disk, "file").unwrap() == wanted,
+                "after {step} steps"
+            );
+        }
+    }
+    let size = wanted.len() as u64;
+    assert_eq!(fs.modify(disk, "file", size + 1, b"x"), Err(Error::BadName));
+    assert_eq!(fs.modify(disk, "file", u64::MAX, b"x"), Err(Error::BadName));
+    // Longer than it is: only what it does not need goes.
+    fs.shorten(disk, "file", u64::MAX).unwrap();
+    assert!(content(fs, disk, "file").unwrap() == wanted);
+    let before = fs.free_bytes(disk).unwrap();
+    fs.write(disk, "copy", &wanted).unwrap();
+    assert_eq!(before - fs.free_bytes(disk).unwrap(), {
+        let after = fs.free_bytes(disk).unwrap();
+        fs.remove(disk, "file").unwrap();
+        fs.free_bytes(disk).unwrap() - after
+    });
+    fs.remove(disk, "copy").unwrap();
+    for step in (0..400).step_by(7) {
+        assert!(content(fs, disk, &format!("other {step}")).unwrap() == pattern(5000, step));
+        fs.remove(disk, &format!("other {step}")).unwrap();
+    }
+    assert!(free - fs.free_bytes(disk).unwrap() <= 8192);
+    assert_eq!(
+        fs.modify(disk, "file", 0, b"x"),
+        Err(Error::NotFound),
+        "a file that is not there"
+    );
+}
+
+#[test]
+fn deltafs_changes_files_bit_by_bit() {
+    let mut disk = Ram::new(64);
+    DeltaFs::format(&mut disk, ROLE_USER, "USER").unwrap();
+    let mut fs = DeltaFs::mount(&mut disk).unwrap();
+    changes_bit_by_bit(&mut fs, &mut disk);
+    let memory = Box::leak(Box::new(Waiting::EMPTY));
+    let mut fs = Grouped::new(DeltaFs::mount(&mut disk).unwrap(), memory);
+    changes_bit_by_bit(&mut fs, &mut disk);
+    fs.sync(&mut disk).unwrap();
+    let mut fs = DeltaFs::mount(&mut disk).unwrap();
+    changes_bit_by_bit(&mut fs, &mut disk);
+}
+
+#[test]
+fn fat32_changes_files_bit_by_bit() {
+    let mut disk = Ram::new(64);
+    Fat32::format(&mut disk, "boot").unwrap();
+    let mut fs = Fat32::mount(&mut disk).unwrap();
+    changes_bit_by_bit(&mut fs, &mut disk);
+    let mut fs = Fat32::mount(&mut disk).unwrap();
+    changes_bit_by_bit(&mut fs, &mut disk);
+}
+
+/// Growing until the disk is full leaves what was written before, and no free space gets lost.
+#[test]
+fn growing_files_can_fill_the_disk() {
+    fn fill(fs: &mut dyn FileSystem, disk: &mut dyn Disk) {
+        let free = fs.free_bytes(disk).unwrap();
+        fs.write(disk, "a", b"").unwrap();
+        let part = pattern(1 << 20, 3);
+        let mut size = 0;
+        loop {
+            match fs.modify(disk, "a", size, &part) {
+                Ok(()) => size += part.len() as u64,
+                Err(error) => break assert_eq!(error, Error::NoSpace),
+            }
+        }
+        assert!(size + 3 * part.len() as u64 > free, "{size} of {free}");
+        assert_eq!(fs.stat(disk, "a").unwrap().size, size);
+        fs.shorten(disk, "a", u64::MAX).unwrap();
+        let mut last = vec![0; part.len()];
+        fs.read(disk, "a", size - part.len() as u64, &mut last)
+            .unwrap();
+        assert!(last == part);
+        fs.remove(disk, "a").unwrap();
+        assert!(free - fs.free_bytes(disk).unwrap() <= 4096);
+    }
+    let mut disk = Ram::new(40);
+    DeltaFs::format(&mut disk, ROLE_USER, "USER").unwrap();
+    fill(&mut DeltaFs::mount(&mut disk).unwrap(), &mut disk);
+    let mut disk = Ram::new(40);
+    Fat32::format(&mut disk, "boot").unwrap();
+    fill(&mut Fat32::mount(&mut disk).unwrap(), &mut disk);
+}
+
+/// A disk that forgets the contents of files, so that it can be large. Only its beginning counts.
+struct Large {
+    ram: Ram,
+    kept: u64,
+}
+
+impl Disk for Large {
+    fn sectors(&self) -> u64 {
+        self.ram.sectors
+    }
+
+    fn read(&mut self, lba: u64, data: &mut [u8]) -> Result<()> {
+        match lba < self.kept {
+            true => self.ram.read(lba, data),
+            false => {
+                data.fill(0);
+                Ok(())
+            }
+        }
+    }
+
+    fn write(&mut self, lba: u64, data: &[u8]) -> Result<()> {
+        match lba < self.kept {
+            true => self.ram.write(lba, data),
+            false => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The bitmaps of files of more than about a gibibyte do not fit into one change.
+#[test]
+fn deltafs_has_files_of_gigabytes() {
+    let mut disk = Large {
+        ram: Ram::new(8 * 1024),
+        kept: 0,
+    };
+    disk.kept = disk.sectors();
+    DeltaFs::format(&mut disk, ROLE_USER, "USER").unwrap();
+    let mut fs = DeltaFs::mount(&mut disk).unwrap();
+    fs.write(&mut disk, "a", b"text").unwrap();
+    // The journal, the bitmaps, the inodes and the root directory.
+    disk.kept = (1 + 16 + 64 + 8192 + 16) * 8;
+    let memory = Box::leak(Box::new(Waiting::EMPTY));
+    let mut fs = Grouped::new(fs, memory);
+    let free = fs.free_bytes(&mut disk).unwrap();
+    let part = vec![1; 4 << 20];
+    let grow = |fs: &mut Grouped, disk: &mut Large| {
+        fs.write(disk, "big", b"").unwrap();
+        for i in 0..700 {
+            fs.modify(disk, "big", i * part.len() as u64, &part)
+                .unwrap();
+        }
+        assert_eq!(fs.stat(disk, "big").unwrap().size, 2800 << 20);
+        fs.sync(disk).unwrap();
+    };
+    grow(&mut fs, &mut disk);
+    // Only the spare room goes.
+    fs.shorten(&mut disk, "big", u64::MAX).unwrap();
+    assert_eq!(fs.stat(&mut disk, "big").unwrap().size, 2800 << 20);
+    fs.shorten(&mut disk, "big", (2800 << 20) - 1).unwrap();
+    assert_eq!(fs.stat(&mut disk, "big").unwrap().size, (2800 << 20) - 1);
+    fs.sync(&mut disk).unwrap();
+    assert_eq!(free - fs.free_bytes(&mut disk).unwrap(), 2800 << 20);
+    fs.shorten(&mut disk, "big", 5).unwrap();
+    assert_eq!(fs.stat(&mut disk, "big").unwrap().size, 5);
+    fs.sync(&mut disk).unwrap();
+    assert_eq!(free - fs.free_bytes(&mut disk).unwrap(), 4096);
+    grow(&mut fs, &mut disk);
+    fs.write(&mut disk, "big", b"small").unwrap();
+    fs.sync(&mut disk).unwrap();
+    assert_eq!(free - fs.free_bytes(&mut disk).unwrap(), 4096);
+    grow(&mut fs, &mut disk);
+    fs.remove(&mut disk, "big").unwrap();
+    fs.sync(&mut disk).unwrap();
+    assert_eq!(fs.free_bytes(&mut disk).unwrap(), free);
+}
+
+/// Whatever is written when the power fails: a growing file has only what was written into it, and
+/// no part of the disk belongs to two files.
+#[test]
+fn growing_files_survive_power_failures() {
+    let mut disk = Ram::new(4);
+    DeltaFs::format(&mut disk, ROLE_USER, "USER").unwrap();
+    let mut fs = DeltaFs::mount(&mut disk).unwrap();
+    let (old, new) = (pattern(9000, 1), pattern(60_000, 2));
+    fs.write(&mut disk, "other", &old).unwrap();
+    fs.write(&mut disk, "file", &new[..10_000]).unwrap();
+    for power in 0.. {
+        let mut disk = disk.clone();
+        disk.power = Some(power);
+        let mut broken = fs;
+        let mut run = || -> Result<()> {
+            for (i, part) in new.chunks(10_000).enumerate().skip(1) {
+                broken.modify(&mut disk, "file", i as u64 * 10_000, part)?;
+                broken.write(&mut disk, &format!("between {i}"), &old)?;
+            }
+            broken.shorten(&mut disk, "file", 30_000)
+        };
+        let done = run().is_ok();
+        disk.power = None;
+        let mut fs = DeltaFs::mount(&mut disk).unwrap();
+        let file = content(&mut fs, &mut disk, "file").unwrap();
+        assert!(file.len() >= 10_000 && file == new[..file.len()], "{power}");
+        // A new file does not change the others.
+        let free = fs.free_bytes(&mut disk).unwrap();
+        fs.write(&mut disk, "c", &vec![5; free as usize / 3])
+            .unwrap();
+        assert!(content(&mut fs, &mut disk, "file").unwrap() == file);
+        for name in names(&mut fs, &mut disk, "") {
+            if name.starts_with("between") || name == "other" {
+                assert!(content(&mut fs, &mut disk, &name).unwrap() == old);
+            }
+        }
+        if done {
+            assert_eq!(file.len(), 30_000);
+            break;
+        }
+    }
 }

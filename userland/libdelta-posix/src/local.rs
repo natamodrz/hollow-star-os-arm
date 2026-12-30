@@ -218,6 +218,11 @@ pub fn shutdown(fd: c_int, how: c_int) -> Result<(), isize> {
     Ok(())
 }
 
+/// Whether a connected socket keeps every message apart (`SOCK_SEQPACKET`).
+pub fn keeps_messages(fd: c_int) -> bool {
+    matches!(files::get(fd), Some(Fd::Pair { read, .. }) if pipe::keeps_messages(read))
+}
+
 /// Process and user at the other end.
 pub fn peer(fd: c_int) -> Result<(u32, u32), isize> {
     match files::get(fd) {
@@ -363,7 +368,9 @@ pub fn receive(
     message.len = received.len;
     let mut count = 0;
     for text in received.about().split(';').filter(|text| !text.is_empty()) {
+        // There is no place for another open file.
         let Some(what) = files::take_one(text) else {
+            message.flags |= MSG_CTRUNC;
             continue;
         };
         let place = HEADER + count * FD;

@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr::{null, null_mut};
 use core::slice;
 
-use libdelta::delta_abi::{NET_NONBLOCK, NET_PEEK, errno as code};
+use libdelta::delta_abi::{NET_NONBLOCK, NET_PEEK, PIPE_SIZE, errno as code};
 use libdelta::net::{self, Ip};
 use libdelta::{sleep, uptime_ms};
 
@@ -18,6 +18,7 @@ use crate::{Global, events, fail, local};
 const AF_INET: c_int = 2;
 const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
+const SOCK_SEQPACKET: c_int = 5;
 const SOCK_RAW: c_int = 3;
 const SOCK_NONBLOCK: c_int = 0o4000;
 const SOCK_CLOEXEC: c_int = 0o2000000;
@@ -29,8 +30,11 @@ const SO_PEERCRED: c_int = 17;
 const SO_DOMAIN: c_int = 39;
 const SO_TYPE: c_int = 3;
 const SO_ERROR: c_int = 4;
+const SO_SNDBUF: c_int = 7;
+const SO_RCVBUF: c_int = 8;
 const MSG_PEEK: c_int = 2;
 const MSG_DONTWAIT: c_int = 0x40;
+const MSG_NOSIGNAL: c_int = 0x4000;
 pub const POLLIN: i16 = 0x001;
 pub const POLLOUT: i16 = 0x004;
 pub const POLLERR: i16 = 0x008;
@@ -274,12 +278,19 @@ pub unsafe extern "C" fn accept4(
     }
 }
 
+fn fail_to_send(error: isize, flags: c_int) -> isize {
+    if error == code::EPIPE && flags & MSG_NOSIGNAL == 0 {
+        crate::signal::nobody_reads();
+    }
+    fail(error) as isize
+}
+
 /// Sends from `data`; for TCP everything unless the socket does not wait.
 pub fn send_bytes(fd: c_int, data: &[u8], flags: c_int, to: Option<(Ip, u16)>) -> isize {
     if local::is_local(fd) {
         return match local::send(fd, data, &[], flags & MSG_DONTWAIT != 0) {
             Ok(count) => count as isize,
-            Err(error) => fail(error) as isize,
+            Err(error) => fail_to_send(error, flags),
         };
     }
     let (id, nonblock) = match socket_of(fd) {
@@ -523,7 +534,7 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const Msghdr, flags: c_int
             unsafe { (slice::from_raw_parts(block, total), control_of(&*message)) };
         match local::send(fd, data, control, flags & MSG_DONTWAIT != 0) {
             Ok(count) => count as isize,
-            Err(error) => fail(error) as isize,
+            Err(error) => fail_to_send(error, flags),
         }
     } else {
         // SAFETY: the block has `total` bytes.
@@ -626,7 +637,7 @@ pub unsafe extern "C" fn setsockopt(
     done(socket_of(fd).map(drop))
 }
 
-/// `SO_ERROR` (taken) and `SO_TYPE`; other options read as 0.
+/// `SO_ERROR` (taken), `SO_TYPE` and the sizes of the buffers; other options read as 0.
 ///
 /// # Safety
 /// `value` has `*length` writable bytes.
@@ -650,7 +661,9 @@ pub unsafe extern "C" fn getsockopt(
                 Ok((pid, user)) => (words, count) = ([pid, user, user], 3),
                 Err(error) => return fail(error),
             },
+            (SOL_SOCKET, SO_TYPE) if local::keeps_messages(fd) => words[0] = SOCK_SEQPACKET as u32,
             (SOL_SOCKET, SO_TYPE) => words[0] = SOCK_STREAM as u32,
+            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => words[0] = PIPE_SIZE as u32,
             (SOL_SOCKET, SO_DOMAIN) => words[0] = local::AF_UNIX as u32,
             _ => {}
         }
@@ -678,6 +691,7 @@ pub unsafe extern "C" fn getsockopt(
             Ok(_) => SOCK_STREAM,
             Err(error) => return fail(error),
         },
+        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => PIPE_SIZE as c_int,
         _ => 0,
     };
     // SAFETY: the caller passes `*length` bytes.
@@ -755,13 +769,15 @@ pub unsafe extern "C" fn socketpair(
         return fail(code::EOPNOTSUPP);
     }
     let base_kind = kind & !(SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if base_kind != SOCK_STREAM && base_kind != SOCK_DGRAM {
-        return fail(code::EOPNOTSUPP);
-    }
-    let Ok(p0) = crate::pipe::create() else {
+    let new = match base_kind {
+        SOCK_STREAM => crate::pipe::create,
+        SOCK_DGRAM | SOCK_SEQPACKET => crate::pipe::create_packets,
+        _ => return fail(code::EOPNOTSUPP),
+    };
+    let Ok(p0) = new() else {
         return fail(code::ENOMEM);
     };
-    let Ok(p1) = crate::pipe::create() else {
+    let Ok(p1) = new() else {
         crate::pipe::close(p0, false);
         crate::pipe::close(p0, true);
         return fail(code::ENOMEM);
@@ -960,7 +976,8 @@ fn ask_sockets(fds: &mut [Pollfd], wait: Option<u64>) -> Result<c_int, isize> {
     Ok(ready)
 }
 
-const FD_SETSIZE: usize = 256;
+/// As many as a set of a Linux program has. Programs with smaller sets have smaller numbers.
+const FD_SETSIZE: usize = 1024;
 const WORD: usize = usize::BITS as usize;
 
 #[repr(C)]
@@ -1029,8 +1046,10 @@ pub unsafe extern "C" fn select(
     }
     for set in [read, write, error] {
         if !set.is_null() {
-            // SAFETY: the caller passes a valid set.
-            unsafe { (*set).bits = [0; FD_SETSIZE / WORD] };
+            for word in 0..count.div_ceil(WORD) {
+                // SAFETY: the caller passes a valid set with room for `count` descriptors.
+                unsafe { (*set).bits[word] = 0 };
+            }
         }
     }
     let mut ready = 0;

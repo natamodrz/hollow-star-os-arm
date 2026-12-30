@@ -10,14 +10,17 @@ mod cd;
 mod dma;
 mod ide;
 mod irq;
+mod nvme;
 mod ram;
 
 use libdelta::delta_abi::{
-    DISK_AHCI, DISK_RAM, IpcMessage, MSG_SD_ACK, MSG_SD_EJECT, MSG_SD_FLUSH, MSG_SD_INFO,
-    MSG_SD_READ, MSG_SD_WRITE, SD_INFO_DISC, SVC_BLK, SdIoPacket, errno, pack_msg, unpack_msg,
+    DISK_AHCI, DISK_NVME, DISK_RAM, IpcMessage, MSG_SD_ACK, MSG_SD_EJECT, MSG_SD_FLUSH,
+    MSG_SD_INFO, MSG_SD_READ, MSG_SD_WRITE, SD_INFO_DISC, SVC_BLK, SdIoPacket, errno, pack_msg,
+    unpack_msg,
 };
 use libdelta::{
-    Result, Shm, disk_controller, port_create, port_recv, port_reply, println, service_register,
+    Result, Shm, disk_controller, may_use_sectors, port_create, port_recv, port_reply, println,
+    service_register,
 };
 
 use cd::Contents;
@@ -36,6 +39,7 @@ type Name = [u8; 40];
 enum Disk {
     Ide(ide::Disk),
     Ahci(ahci::Disk),
+    Nvme(nvme::Disk),
     Ram(ram::Disk),
 }
 
@@ -44,6 +48,7 @@ impl Disk {
         match self {
             Self::Ide(disk) => disk.sectors,
             Self::Ahci(disk) => disk.sectors,
+            Self::Nvme(disk) => disk.sectors,
             Self::Ram(disk) => disk.sectors,
         }
     }
@@ -70,7 +75,7 @@ impl Disk {
         match self {
             Self::Ide(disk) => disk.sectors = sectors,
             Self::Ahci(disk) => disk.sectors = sectors,
-            Self::Ram(_) => {}
+            Self::Nvme(_) | Self::Ram(_) => {}
         }
     }
 
@@ -78,6 +83,7 @@ impl Disk {
         match self {
             Self::Ide(disk) => &disk.name,
             Self::Ahci(disk) => &disk.name,
+            Self::Nvme(disk) => &disk.name,
             Self::Ram(_) => b"RAM disk                                ",
         }
     }
@@ -90,6 +96,7 @@ impl Disk {
         match self {
             Self::Ide(disk) => disk.read(lba, data),
             Self::Ahci(disk) => disk.read(lba, data),
+            Self::Nvme(disk) => disk.read(lba, data),
             Self::Ram(disk) => disk.read(lba, data),
         }
     }
@@ -102,6 +109,7 @@ impl Disk {
         match self {
             Self::Ide(disk) => disk.write(lba, data),
             Self::Ahci(disk) => disk.write(lba, data),
+            Self::Nvme(disk) => disk.write(lba, data),
             Self::Ram(disk) => disk.write(lba, data),
         }
     }
@@ -113,6 +121,7 @@ impl Disk {
         match self {
             Self::Ide(disk) => disk.flush(),
             Self::Ahci(disk) => disk.flush(),
+            Self::Nvme(disk) => disk.flush(),
             Self::Ram(_) => Ok(()),
         }
     }
@@ -129,6 +138,7 @@ impl Disks {
         let name = match disk {
             Disk::Ide(_) => "IDE",
             Disk::Ahci(_) => "SATA",
+            Disk::Nvme(_) => "NVMe",
             Disk::Ram(_) => "memory",
         };
         let mib = disk.sectors() / 2048;
@@ -232,6 +242,15 @@ fn serve() -> Result<()> {
             disks.add(Disk::Ram(unsafe { ram::Disk::new(&controller) }));
             continue;
         }
+        if controller.kind == DISK_NVME {
+            let result = nvme::probe(controller.virt_base, &mut |disk| {
+                disks.add(Disk::Nvme(disk));
+            });
+            if let Err(code) = result {
+                println!("[disk]   NVMe controller failed: error {code}");
+            }
+            continue;
+        }
         let irq = irq::Irq::new(controller.irq_num)?;
         if controller.kind == DISK_AHCI {
             let result = ahci::probe(controller.virt_base, irq, &mut |disk| {
@@ -252,7 +271,11 @@ fn serve() -> Result<()> {
         let msg = port_recv(port)?;
         let reply = match unpack_msg::<SdIoPacket>(&msg) {
             Some(mut packet) => {
-                let result = disks.handle(msg.tag, &mut packet);
+                let allowed = msg.tag == MSG_SD_INFO || may_use_sectors(msg.sender_pid);
+                let result = match allowed {
+                    true => disks.handle(msg.tag, &mut packet),
+                    false => Err(errno::EPERM),
+                };
                 packet.status = result.err().unwrap_or(0) as i32;
                 pack_msg(MSG_SD_ACK, &packet)
             }

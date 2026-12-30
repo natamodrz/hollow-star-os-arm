@@ -73,7 +73,53 @@ assert_layout! {
     crate::gpu::GpuComposePacket, 80 {
         width 0, height 2, dirty 4, brightness 12, count 13, status 14, layers 16
     }
+    crate::gpu::GpuAdapterPacket, 80 {
+        vendor_id 0, device_id 2, vram_mib 4, caps 8, driver_len 12, name_len 13, _pad 14,
+        driver 16, name 32
+    }
+    crate::gpu::GpuTelemetryPacket, 32 {
+        gpu_busy_permille 0, temp_c 2, vram_used_mib 4, vram_total_mib 8, core_mhz 12,
+        mem_mhz 14, fan_rpm 16, fan_percent 18, power_profile 19, power_mw 20, flags 24, status 28
+    }
+    crate::gpu::GpuDisplayMode, 8 {
+        width 0, height 2, refresh_hz 4, flags 6
+    }
+    crate::gpu::GpuModeListPacket, 76 {
+        start 0, total 2, count 4, _pad 5, status 8, modes 12
+    }
+    crate::gpu::GpuModePacket, 20 {
+        width 0, height 4, refresh_hz 8, flags 10, pitch 12, status 16
+    }
+    crate::gpu::GpuPresentPacket, 28 {
+        shm_id 0, width 4, height 6, dirty 8, flags 16, shift 20, status 24
+    }
+    crate::gpu::GpuCursorPacket, 20 {
+        op 0, visible 1, hotspot_x 2, hotspot_y 3, shm_id 4, x 8, y 12, status 16
+    }
+    crate::gpu::GpuControlPacket, 16 {
+        mask 0, power_profile 4, fan_percent 5, vsync_override 6, _pad 7, core_offset_mhz 8,
+        mem_offset_mhz 10, status 12
+    }
+    crate::gpu::GpuContextPacket, 20 {
+        ctx_id 0, shm_id 4, flags 8, features 12, status 16
+    }
+    crate::gpu::GpuSubmitPacket, 32 {
+        ctx_id 0, cmd_shm_id 4, cmd_offset 8, cmd_bytes 12, target_shm_id 16, flags 20,
+        fence_id 24, status 28
+    }
+    crate::gpu::GpuFencePacket, 16 {
+        ctx_id 0, fence_id 4, timeout_ms 8, status 12
+    }
+    crate::gpu::GpuBoPacket, 24 {
+        op 0, usage 1, _pad 2, ctx_id 4, handle 8, shm_id 12, size 16, status 20
+    }
     crate::power::PowerStatusPacket, 8 {
         present 0, gauge 1, percent 2, flags 3, millivolts 4, i2c_addr 6, _pad 7
+    }
+    crate::power::BatteryEntry, 8 {
+        present 0, percent 1, flags 2, _pad 3, millivolts 4, _pad2 6
+    }
+    crate::power::PowerBatteriesPacket, 36 {
+        count 0, external 1, _pad 2, entries 4
     }
 }

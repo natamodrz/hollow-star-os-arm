@@ -56,7 +56,16 @@ Good habits, which the desktop's own programs follow:
 - Colors from the theme (`BG`, `PANEL`, `TEXT`, `MUTED`, `ACCENT`), rounded panels
   (`canvas.rounded`), no pixel fonts; the window should look like the rest of the system.
 - `Esc` closes dialogs; `F1` belongs to the program.
+- A program that would lose something opens its window with `Window::asking`: the × then sends
+  `Event::Key(KeyCode::CloseWindow, _)`, and the program asks before it ends (see `apps/terminal/src/ask.rs`).
+- A program that plays something sets `window.media_keys = true` and gets
+  `Event::Key(KeyCode::Media, code)` for play, stop, next and previous, also in the background
+  (see `apps/player`).
 - Show the keys at the bottom: `[Up, Down] Choose`.
+- `icon.png` beside `exec` in the bundle is the icon in Start and in the dock: a square PNG with 64 × 64
+  pixels or more (at most 1024) and a transparent background, not interlaced. Without it the program gets
+  a tile with its first letter. This is for `/user/apps`; programs in `/system/apps` have a drawing in
+  `libdelta-ui/src/icons.txt` and a line in `icons::program`.
 
 ### 3. Make your own
 

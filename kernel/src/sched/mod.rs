@@ -126,16 +126,17 @@ pub fn init_boot_cpu() {
     let stack = alloc_stack().expect("memory for the idle thread");
     let mut sched = SCHED.lock();
     sched.adopt(0, Priority::IDLE).expect("empty thread table");
+    note_current(&sched, 0);
     let idle = sched.spawn_idle(0, stack).expect("empty thread table");
     prepare(idle, stack, None, |_| idle_loop(), 0);
 }
 
 /// Turns the start-up code of a secondary CPU into its idle thread.
 pub fn init_secondary_cpu(cpu: usize) {
-    SCHED
-        .lock()
-        .adopt_idle(cpu)
-        .expect("thread table has room for idle threads");
+    let mut sched = SCHED.lock();
+    let idle = sched.adopt_idle(cpu);
+    idle.expect("thread table has room for idle threads");
+    note_current(&sched, cpu);
 }
 
 /// Starts a kernel thread, restricted to CPU `affinity` if given. `None` if memory or thread
@@ -174,15 +175,28 @@ fn spawn_thread(
         return None;
     };
     prepare(id, stack, user, entry, arg);
-    smp::kick(sched.kick_for(id));
+    smp::kick(&sched, sched.kick_for(id));
     Some(id)
 }
 
+/// The thread that each CPU runs, as [`ThreadId::as_raw`], or `u64::MAX`. The scheduler knows it as
+/// well, but nearly every system call asks, and all CPUs would wait for one lock.
+static CURRENT: [AtomicU64; hal_core::MAX_CPUS] =
+    [const { AtomicU64::new(u64::MAX) }; hal_core::MAX_CPUS];
+
+/// After every change, by the CPU itself with interrupts off.
+fn note_current(sched: &Scheduler, cpu: usize) {
+    let raw = sched.current(cpu).map_or(u64::MAX, ThreadId::as_raw);
+    CURRENT[cpu].store(raw, Ordering::Relaxed);
+}
+
 pub fn current() -> ThreadId {
-    let sched = SCHED.lock();
-    sched
-        .current(arch::cpu_index())
-        .expect("scheduler runs on this CPU")
+    // The thread must not move to another CPU between the two steps.
+    let flags = arch::save_flags_disable_irqs();
+    let raw = CURRENT[arch::cpu_index()].load(Ordering::Relaxed);
+    arch::restore_flags(flags);
+    assert!(raw != u64::MAX, "scheduler runs on this CPU");
+    ThreadId::from_raw(raw)
 }
 
 /// Timer ticks in which a thread ran.
@@ -225,7 +239,7 @@ pub fn any_foreign() -> bool {
 pub fn set_foreign(settings: Settings) {
     let flags = arch::save_flags_disable_irqs();
     *EXTRA[current().slot()].foreign.lock() = settings;
-    arch::set_thread_pointer(settings.thread_pointer);
+    arch::set_thread_pointers(settings.thread_pointers);
     arch::restore_flags(flags);
 }
 
@@ -280,6 +294,20 @@ pub fn while_unused<T>(space: Space, action: impl FnOnce() -> T) -> Option<T> {
     (!used).then(action)
 }
 
+/// Runs `action` for every other CPU that has a thread of `space` now, with the scheduler locked. A
+/// CPU that is about to leave it loads another space before it does anything else.
+pub fn for_other_cpus_in(space: Space, mut action: impl FnMut(usize)) {
+    let sched = SCHED.lock();
+    let me = arch::cpu_index();
+    for cpu in (0..hal_core::MAX_CPUS).filter(|cpu| *cpu != me) {
+        if let Some(id) = sched.current(cpu)
+            && EXTRA[id.slot()].space.load(Ordering::Acquire) == space.as_raw()
+        {
+            action(cpu);
+        }
+    }
+}
+
 /// Sleeps until [`wake`]. May return early, so callers re-check their condition in a loop.
 pub fn block() {
     reschedule(|sched, cpu| sched.block(cpu), false);
@@ -311,55 +339,70 @@ pub fn ring_alarms(now: u64) {
     }
 }
 
+/// How much of a list an interrupt has on its stack at once.
+const PART: usize = 64;
+const PARTS: usize = MAX_THREADS / PART;
+
 // Two functions, so that an interrupt never needs the stack for both lists.
 #[inline(never)]
 fn wake_sleepers(now: u64) {
-    let mut to_wake = [None; MAX_THREADS];
-    {
-        let mut alarms = ALARMS.lock();
-        let mut next = u64::MAX;
-        for (alarm, thread) in alarms.iter_mut().zip(&mut to_wake) {
-            if let Some((_, sleeper)) = alarm.take_if(|(tick, _)| *tick <= now) {
-                *thread = Some(sleeper);
-            } else if let Some((tick, _)) = alarm {
-                next = next.min(*tick);
+    for part in 0..PARTS {
+        let mut to_wake = [None; PART];
+        {
+            let mut alarms = ALARMS.lock();
+            if part == 0 {
+                NEXT_ALARM.store(u64::MAX, Ordering::Release);
             }
+            let mut next = u64::MAX;
+            for (alarm, thread) in alarms[part * PART..].iter_mut().zip(&mut to_wake) {
+                if let Some((_, sleeper)) = alarm.take_if(|(tick, _)| *tick <= now) {
+                    *thread = Some(sleeper);
+                } else if let Some((tick, _)) = alarm {
+                    next = next.min(*tick);
+                }
+            }
+            NEXT_ALARM.fetch_min(next, Ordering::AcqRel);
         }
-        NEXT_ALARM.store(next, Ordering::Release);
-    }
-    for thread in to_wake.iter().flatten() {
-        wake(*thread);
+        for thread in to_wake.iter().flatten() {
+            wake(*thread);
+        }
     }
 }
 
 #[inline(never)]
 fn ring_signals(now: u64) {
-    let mut to_signal = [None; MAX_THREADS];
-    {
-        let mut timers = SIGNAL_TIMERS.lock();
-        let mut next = u64::MAX;
-        for (timer, target) in timers.iter_mut().zip(&mut to_signal) {
-            if let Some((tick, every, thread)) = *timer
-                && tick <= now
-            {
-                *timer = (every > 0).then_some((now + every, every, thread));
-                *target = Some(thread);
+    for part in 0..PARTS {
+        let mut to_signal = [None; PART];
+        {
+            let mut timers = SIGNAL_TIMERS.lock();
+            if part == 0 {
+                NEXT_SIGNAL.store(u64::MAX, Ordering::Release);
             }
-            if let Some((tick, _, _)) = *timer {
-                next = next.min(tick);
+            let mut next = u64::MAX;
+            for (timer, target) in timers[part * PART..].iter_mut().zip(&mut to_signal) {
+                if let Some((tick, every, thread)) = *timer
+                    && tick <= now
+                {
+                    *timer = (every > 0).then_some((now + every, every, thread));
+                    *target = Some(thread);
+                }
+                if let Some((tick, _, _)) = *timer {
+                    next = next.min(tick);
+                }
             }
+            NEXT_SIGNAL.fetch_min(next, Ordering::AcqRel);
         }
-        NEXT_SIGNAL.store(next, Ordering::Release);
-    }
-    for thread in to_signal.iter().flatten() {
-        signal::raise(*thread, delta_abi::signal::ALRM);
+        for thread in to_signal.iter().flatten() {
+            signal::raise(*thread, delta_abi::signal::ALRM);
+        }
     }
 }
 
 /// Wakes a thread. A wakeup sent before the thread blocks is not lost.
 pub fn wake(id: ThreadId) {
     let mut sched = SCHED.lock();
-    smp::kick(sched.wake(id));
+    let cpu = sched.wake(id);
+    smp::kick(&sched, cpu);
 }
 
 /// Lets other threads of the same or higher priority run.
@@ -374,7 +417,8 @@ pub fn priority(id: ThreadId) -> Priority {
 /// Priority inheritance: raises `id` to at least `to` until [`restore_priority`].
 pub fn boost_priority(id: ThreadId, to: Priority) {
     let mut sched = SCHED.lock();
-    smp::kick(sched.boost(id, to));
+    let cpu = sched.boost(id, to);
+    smp::kick(&sched, cpu);
 }
 
 pub fn restore_priority(id: ThreadId) {
@@ -466,7 +510,11 @@ pub fn switches() -> u64 {
 
 pub fn idle_loop() -> ! {
     loop {
-        arch::wait_for_interrupt();
+        if smp::look_for_work() {
+            preempt();
+        } else {
+            arch::wait_for_interrupt();
+        }
     }
 }
 
@@ -478,7 +526,11 @@ fn reschedule(update: impl FnOnce(&mut Scheduler, usize) -> bool, yielding: bool
         let mut sched = SCHED.lock();
         let cpu = arch::cpu_index();
         if update(&mut sched, cpu) {
-            sched.schedule(cpu, yielding)
+            let switch = sched.schedule(cpu, yielding);
+            if switch.is_some() {
+                note_current(&sched, cpu);
+            }
+            switch
         } else {
             None
         }
@@ -497,6 +549,7 @@ fn reschedule(update: impl FnOnce(&mut Scheduler, usize) -> bool, yielding: bool
 /// Loads the address space, kernel stack and I/O ports of the next thread. Interrupts are off.
 fn activate(switch: Switch) {
     let [from, to] = [switch.from, switch.to].map(|slot| &EXTRA[slot]);
+    smp::switched(arch::cpu_index());
     let mut ports = NO_PORTS;
     for (range, packed) in ports.iter_mut().zip(&to.ports) {
         let packed = packed.load(Ordering::Relaxed);
@@ -514,9 +567,9 @@ fn activate(switch: Switch) {
         arch::fpu::save(FPU_STATES[switch.from].0.get());
         arch::fpu::restore(FPU_STATES[switch.to].0.get());
     }
-    let [old, new] = [from, to].map(|t| t.foreign.lock().thread_pointer);
+    let [old, new] = [from, to].map(|t| t.foreign.lock().thread_pointers);
     if old != new && !arch::STATE_HAS_THREAD_POINTER {
-        arch::set_thread_pointer(new);
+        arch::set_thread_pointers(new);
     }
     let space = to.space.load(Ordering::Relaxed);
     if space != from.space.load(Ordering::Relaxed) {
@@ -533,7 +586,7 @@ fn finish_switch() {
     let finished = {
         let mut sched = SCHED.lock();
         let finished = sched.finish_switch(arch::cpu_index());
-        smp::kick(finished.kick);
+        smp::kick(&sched, finished.kick);
         finished
     };
     if let Some(stack) = finished.free_stack {

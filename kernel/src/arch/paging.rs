@@ -1,8 +1,10 @@
 //! Address spaces. Every space shares the kernel half; the lower half belongs to one process.
 //!
 //! Threads of one process share a space, and the swap file takes pages from others, so [`TABLES`]
-//! guards every change. Switching to another space flushes the TLB. A mapping that is taken away
-//! is only invalidated on the calling CPU.
+//! guards every change. Switching to another space flushes the TLB. [`Space::unmap_all`],
+//! [`Space::vacate`] and [`Space::protect`] also reach the other CPUs with threads of the process
+//! ([`smp::flush_others`]); [`Space::unmap`] is only for the calling CPU. Until all of them have
+//! forgotten a page, nothing else may get its frame or its address ([`LEAVING`]).
 //!
 //! An entry that is not present but not `0` either is a promise: the page is zeroed memory that
 //! comes with the first access ([`EMPTY`]), or it is in the swap file ([`SWAPPED`]).
@@ -18,25 +20,36 @@ use super::imp::mmu::{
 };
 pub use super::imp::mmu::{init_memory_types, physical_end};
 use crate::mem::{phys_to_virt, pmm};
-use crate::swap;
 use crate::sync::IrqSpinLock;
+use crate::{smp, swap};
 
-use bits::{ACCESSED, LINK, NEW, PRESENT, SHARED, USER, WRITABLE, no_execute};
+use bits::{ACCESSED, LATER, LINK, NEW, PRESENT, SHARED, TURNS, USER, WRITABLE, no_execute};
 
 // Entries without `PRESENT`, which the CPU does not read. The access rights are in the bits of
 // `ALLOWS`, and the place in the swap file is where the address of the frame would be.
 const EMPTY: Entry = 1 << 10;
 const SWAPPED: Entry = 1 << 11;
+/// Nothing is here any more, but other CPUs may still know the page, so the address is not free yet.
+/// Alone in an entry.
+const LEAVING: Entry = 1 << 9;
 const ALLOWS: Entry = 3 << 3;
 const ALLOWS_WRITE: Entry = 1 << 3;
 const ALLOWS_EXECUTE: Entry = 2 << 3;
+const ALLOWS_BOTH: Entry = ALLOWS_WRITE | ALLOWS_EXECUTE;
 
 /// Held while tables of any user half change. Inside it only the frame allocator and the swap file
 /// are locked.
 static TABLES: IrqSpinLock<()> = IrqSpinLock::new(());
 
-/// End of the addresses a process may use.
+/// End of the addresses that programs get without asking for certain ones.
 pub const USER_END: usize = 0x8000_0000;
+/// End of the user half. Only foreign code on 64-bit CPUs has something beyond [`USER_END`]. The
+/// last page stays free, as an address right behind it would not be a valid one.
+pub const SPACE_END: usize = if cfg!(target_pointer_width = "64") {
+    (1_u64 << 47) as usize - PAGE_SIZE
+} else {
+    USER_END
+};
 
 const ENTRIES: usize = 1 << INDEX_BITS;
 /// First top-level entry of the kernel half.
@@ -50,6 +63,9 @@ pub enum Access {
     ReadOnly,
     ReadWrite,
     Execute,
+    /// Writable or executable, whatever the program did last, but never both ([`Space::make_executable`]). For
+    /// foreign programs that make code while they run.
+    Turning,
     /// Registers: writable and never cached.
     Device,
     /// Writable pixels: the CPU collects writes instead of caching them.
@@ -69,6 +85,7 @@ impl Missing {
         match access {
             Access::ReadWrite | Access::Device | Access::Screen => ALLOWS_WRITE,
             Access::Execute => ALLOWS_EXECUTE,
+            Access::Turning => ALLOWS_BOTH,
             Access::ReadOnly => 0,
         }
     }
@@ -81,6 +98,7 @@ impl Missing {
         match self.0 & ALLOWS {
             ALLOWS_WRITE => Access::ReadWrite,
             ALLOWS_EXECUTE => Access::Execute,
+            ALLOWS_BOTH => Access::Turning,
             _ => Access::ReadOnly,
         }
     }
@@ -92,10 +110,18 @@ impl Missing {
 
     /// Whether the program may use the page this way.
     pub fn permits(self, write: bool) -> bool {
-        !write || self.access() == Access::ReadWrite
+        !write || matches!(self.access(), Access::ReadWrite | Access::Turning)
     }
 }
 
+/// Result of [`Space::make_writable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// The program can try again.
+    Done,
+    NeedsFrame,
+    Forbidden,
+}
 /// Root page table of an address space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Space(usize);
@@ -255,7 +281,7 @@ impl Space {
 
     /// What stands in for the page at `va`, if it is not in memory.
     pub fn missing(self, va: usize) -> Option<Missing> {
-        if va >= USER_END {
+        if va >= SPACE_END {
             return None;
         }
         // SAFETY: as in `unmap`.
@@ -317,7 +343,7 @@ impl Space {
     ) -> usize {
         let _guard = TABLES.lock();
         let (mut taken, mut looks) = (0, 0);
-        while *from < USER_END && looks < most_looks && taken < out.len() {
+        while *from < SPACE_END && looks < most_looks && taken < out.len() {
             looks += 1;
             let va = *from;
             let entry = match self.entry(va) {
@@ -330,18 +356,19 @@ impl Space {
             *from = va + PAGE_SIZE;
             // SAFETY: `entry` points into the last-level table covering `va`; the lock is held.
             let entry = unsafe { &mut *entry };
-            if *entry & PRESENT == 0 || *entry & SHARED != 0 || va == keep {
+            // A frame that others use as well would not be free afterwards.
+            if *entry & PRESENT == 0
+                || *entry & SHARED != 0
+                || va == keep
+                || pmm::is_shared(frame_of(*entry))
+            {
                 continue;
             }
             if *entry & ACCESSED != 0 {
                 *entry &= !ACCESSED;
                 continue;
             }
-            let access = match *entry {
-                entry if entry & WRITABLE != 0 => Access::ReadWrite,
-                entry if entry & no_execute() != 0 => Access::ReadOnly,
-                _ => Access::Execute,
-            };
+            let access = access_of(*entry).unwrap_or(Access::ReadOnly);
             out[taken] = frame_of(*entry);
             *entry = ((place + taken) << 12) as Entry | SWAPPED | Missing::allows(access);
             taken += 1;
@@ -349,13 +376,51 @@ impl Space {
         taken
     }
 
-    /// A new space with a copy of every private page of the user half, for `fork`. Shared pages
-    /// (shared memory, registers of devices, the screen) are left out: they stay with this space.
+    /// The next page from `*from` on that is in the swap file, with its address. Looks at
+    /// `most_looks` pages and moves `from`.
+    ///
+    /// # Safety
+    ///
+    /// The space must not be destroyed meanwhile.
+    pub unsafe fn next_swapped(
+        self,
+        from: &mut usize,
+        most_looks: usize,
+    ) -> Option<(usize, Missing)> {
+        let _guard = TABLES.lock();
+        for _ in 0..most_looks {
+            let va = *from;
+            if va >= SPACE_END {
+                break;
+            }
+            let entry = match self.entry(va) {
+                Ok(entry) => entry,
+                Err(span) => {
+                    *from = (va | (span - 1)) + 1;
+                    continue;
+                }
+            };
+            *from = va + PAGE_SIZE;
+            // SAFETY: `entry` points into the last-level table covering `va`; the lock is held.
+            let missing = Missing::of(unsafe { *entry });
+            if let Some(missing) = missing.filter(|missing| missing.place().is_some()) {
+                return Some((va, missing));
+            }
+        }
+        None
+    }
+
+    /// A new space with the private pages of the user half, for `fork`. Both spaces use the same
+    /// frames until one of them writes to a page. Shared pages (shared memory, registers of devices,
+    /// the screen) are left out: they stay with this space. No lock may be held.
     pub fn copy_private(self) -> Option<Self> {
         let copy = Self::new()?;
-        // SAFETY: the caller's thread owns this space, so its tables do not change meanwhile; the
-        // copy is not used by anybody yet.
+        // SAFETY: the caller's thread runs in this space, so its tables stay; the copy is not used by
+        // anybody yet.
         let copied = unsafe { copy_table(self.0, copy, LEVELS - 1, 0, KERNEL_HALF) };
+        // Pages of this space cannot be written any more until they are its own again.
+        crate::arch::flush_tlb();
+        smp::flush_others(self);
         if copied.is_none() {
             // SAFETY: no CPU has used the copy.
             unsafe { copy.destroy() };
@@ -377,36 +442,106 @@ impl Space {
         (old & PRESENT != 0).then_some(frame_of(old))
     }
 
-    /// Removes `pages` mappings from `start` on and hands their frames to `free`. Holes are fine.
-    pub fn unmap_all(self, start: usize, pages: usize, mut free: impl FnMut(PhysAddr)) {
+    /// Removes `pages` mappings of frames that others keep from `start` on. Before one of these frames
+    /// is freed the caller must call [`Self::vacate`], which also makes the addresses free again.
+    pub fn leave(self, start: usize, pages: usize) {
+        self.change(start, pages, |va, entry| {
+            if *entry & PRESENT != 0 {
+                *entry = LEAVING;
+                flush_page(va);
+            }
+        });
+    }
+
+    /// Has all CPUs forget the pages that [`Self::leave`] removed. No lock may be held.
+    pub fn vacate(self, start: usize, pages: usize) {
+        smp::flush_others(self);
+        self.change(start, pages, |_, entry| {
+            if *entry == LEAVING {
+                *entry = 0;
+            }
+        });
+    }
+
+    /// Hands `pages` entries from `start` on to `what`, with their addresses.
+    fn change(self, start: usize, pages: usize, mut what: impl FnMut(usize, &mut Entry)) {
         let mut done = 0;
         while done < pages {
             let start = start + done * PAGE_SIZE;
             // For each table anew, so that interrupts do not wait long.
             let _guard = TABLES.lock();
             // SAFETY: the lock is held.
-            let row = match unsafe { self.entries(start, pages - done) } {
-                Ok(row) => row,
-                Err(hole) => {
-                    done += hole;
-                    continue;
+            match unsafe { self.entries(start, pages - done) } {
+                Ok(row) => {
+                    done += row.len();
+                    for (page, entry) in row.iter_mut().enumerate() {
+                        what(start + page * PAGE_SIZE, entry);
+                    }
                 }
-            };
-            done += row.len();
-            for (page, entry) in row.iter_mut().enumerate() {
-                let old = core::mem::replace(entry, 0);
-                if old & PRESENT != 0 {
-                    flush_page(start + page * PAGE_SIZE);
-                    free(frame_of(old));
-                } else if let Some(place) = Missing::of(old).and_then(Missing::place) {
-                    swap::release(place);
-                }
+                Err(hole) => done += hole,
             }
         }
     }
 
-    /// Changes the access rights of `pages` mapped pages from `start` on.
+    /// Removes `pages` mappings from `start` on and hands their frames to `free` when no other thread
+    /// can reach them any more. Holes are fine. No lock may be held. With `keep` there is zeroed memory
+    /// with the same rights afterwards.
+    pub fn unmap_all(self, start: usize, pages: usize, keep: bool, mut free: impl FnMut(PhysAddr)) {
+        const MOST: usize = 64;
+        let mut done = 0;
+        while done < pages {
+            let mut frames = [PhysAddr(0); MOST];
+            let mut count = 0;
+            let before = done;
+            {
+                let start = start + done * PAGE_SIZE;
+                // For each part anew, so that interrupts do not wait long.
+                let _guard = TABLES.lock();
+                // SAFETY: the lock is held.
+                let row = match unsafe { self.entries(start, pages - done) } {
+                    Ok(row) => row,
+                    Err(hole) => {
+                        done += hole;
+                        continue;
+                    }
+                };
+                for (page, entry) in row.iter_mut().enumerate() {
+                    if count == MOST {
+                        break;
+                    }
+                    done += 1;
+                    let new = match access_of(*entry) {
+                        Some(access) if keep => Missing::empty(access).0,
+                        // As in `leave`.
+                        _ if *entry & PRESENT != 0 || *entry == LEAVING => LEAVING,
+                        _ => 0,
+                    };
+                    let old = core::mem::replace(entry, new);
+                    if old & PRESENT != 0 {
+                        flush_page(start + page * PAGE_SIZE);
+                        frames[count] = frame_of(old);
+                        count += 1;
+                    } else if let Some(place) = Missing::of(old).and_then(Missing::place) {
+                        swap::release(place);
+                    }
+                }
+            }
+            if count > 0 {
+                self.vacate(start + before * PAGE_SIZE, done - before);
+                frames[..count].iter().for_each(|frame| free(*frame));
+            }
+        }
+    }
+
+    /// Changes the access rights of `pages` mapped pages from `start` on, for all threads. No lock may
+    /// be held.
     pub fn protect(self, start: usize, pages: usize, access: Access) -> Option<()> {
+        let changed = self.protect_here(start, pages, access);
+        smp::flush_others(self);
+        changed
+    }
+
+    fn protect_here(self, start: usize, pages: usize, access: Access) -> Option<()> {
         let mut done = 0;
         while done < pages {
             let start = start + done * PAGE_SIZE;
@@ -421,8 +556,16 @@ impl Space {
                     if access == Access::Execute {
                         code_written(phys_to_virt(frame_of(*entry).as_usize()), PAGE_SIZE);
                     }
+                    let mut flags = bits::of(access);
+                    if flags & WRITABLE != 0
+                        && *entry & SHARED == 0
+                        && pmm::is_shared(frame_of(*entry))
+                    {
+                        let later = if flags & TURNS != 0 { 0 } else { LATER };
+                        flags = bits::set_writable(flags, false) | later;
+                    }
                     let kept = *entry & (ADDR_MASK | SHARED);
-                    *entry = kept | PRESENT | USER | NEW | bits::of(access);
+                    *entry = kept | PRESENT | USER | NEW | flags;
                     flush_page(start + page * PAGE_SIZE);
                 } else {
                     return None;
@@ -432,9 +575,89 @@ impl Space {
         Some(())
     }
 
+    /// Makes a page of [`Access::Turning`] executable for all threads. Returns whether there is one at
+    /// `va`. No lock may be held.
+    pub fn make_executable(self, va: usize) -> bool {
+        if va >= SPACE_END {
+            return false;
+        }
+        {
+            let _guard = TABLES.lock();
+            let Ok(entry) = self.entry(va) else {
+                return false;
+            };
+            // SAFETY: `entry` points into the last-level table covering `va`; the lock is held.
+            let entry = unsafe { &mut *entry };
+            if *entry & (PRESENT | TURNS) != PRESENT | TURNS {
+                return false;
+            }
+            code_written(phys_to_virt(frame_of(*entry).as_usize()), PAGE_SIZE);
+            *entry = bits::set_writable(*entry, false) & !no_execute();
+            flush_page(va);
+        }
+        smp::flush_others(self);
+        true
+    }
+
+    /// Makes a page in memory writable that the program may write to ([`LATER`],
+    /// [`Access::Turning`]). If another space uses its frame, `spare` gets the contents and takes its
+    /// place. No lock may be held.
+    pub fn make_writable(self, va: usize, spare: &mut Option<PhysAddr>) -> Written {
+        if va >= SPACE_END {
+            return Written::Forbidden;
+        }
+        let old = {
+            let _guard = TABLES.lock();
+            let Ok(entry) = self.entry(va) else {
+                return Written::Forbidden;
+            };
+            // SAFETY: `entry` points into the last-level table covering `va`; the lock is held.
+            let entry = unsafe { &mut *entry };
+            if *entry & PRESENT == 0 {
+                // It went to the swap file just now, or there is none.
+                return match *entry {
+                    0 => Written::Forbidden,
+                    _ => Written::Done,
+                };
+            }
+            if *entry & WRITABLE != 0 {
+                return Written::Done;
+            }
+            if *entry & (LATER | TURNS) == 0 {
+                return Written::Forbidden;
+            }
+            let frame = frame_of(*entry);
+            let flags = bits::set_writable(*entry & !(ADDR_MASK | LATER), true) | no_execute();
+            let old = if pmm::is_shared(frame) {
+                let Some(new) = spare.take() else {
+                    return Written::NeedsFrame;
+                };
+                // SAFETY: both are whole frames. Nobody can write to the old one, and nobody else
+                // knows the new one yet.
+                unsafe { copy_frame(frame, new) };
+                *entry = new.as_u64() as Entry | flags;
+                Some(frame)
+            } else {
+                *entry = frame.as_u64() as Entry | flags;
+                None
+            };
+            flush_page(va);
+            if old.is_none() && flags & TURNS == 0 {
+                // Others only find out later that they may write as well.
+                return Written::Done;
+            }
+            old
+        };
+        smp::flush_others(self);
+        if let Some(old) = old {
+            pmm::free_frame(old).expect("the frame was in use");
+        }
+        Written::Done
+    }
+
     /// Physical address behind user address `va`, if the process may read (or write) it.
     pub fn translate(self, va: usize, write: bool) -> Option<PhysAddr> {
-        if va >= USER_END {
+        if va >= SPACE_END {
             return None;
         }
         // SAFETY: as in `unmap`.
@@ -468,6 +691,38 @@ impl Space {
             }
         }
         None
+    }
+
+    /// The next pages from `from` on that are there or promised, as far as they lie side by side with
+    /// the same access rights.
+    pub fn next_area(self, from: usize) -> Option<(Range<usize>, Access)> {
+        let mut va = from - from % PAGE_SIZE;
+        let mut found: Option<(Range<usize>, Access)> = None;
+        while va < SPACE_END {
+            // For each table anew, so that interrupts do not wait long.
+            let _guard = TABLES.lock();
+            // SAFETY: the lock is held.
+            let row = match unsafe { self.entries(va, (SPACE_END - va) / PAGE_SIZE) } {
+                Ok(row) => row,
+                Err(_) if found.is_some() => break,
+                Err(hole) => {
+                    va += hole * PAGE_SIZE;
+                    continue;
+                }
+            };
+            for entry in row {
+                match (&mut found, access_of(*entry)) {
+                    (Some((area, now)), Some(access)) if *now == access => {
+                        area.end = va + PAGE_SIZE;
+                    }
+                    (Some(_), _) => return found,
+                    (None, Some(access)) => found = Some((va..va + PAGE_SIZE, access)),
+                    (None, None) => {}
+                }
+                va += PAGE_SIZE;
+            }
+        }
+        found
     }
 
     /// Number of pages that belong to this space alone.
@@ -519,12 +774,26 @@ fn frame_of(entry: Entry) -> PhysAddr {
     PhysAddr((entry & ADDR_MASK) as u64)
 }
 
-/// Copies the private pages below the first `count` entries of table `phys` into `into`. `va`
-/// is the first address that the table covers.
+/// What the program may do with a page of memory, if there is one.
+fn access_of(entry: Entry) -> Option<Access> {
+    if entry & PRESENT == 0 {
+        return Missing::of(entry).map(Missing::access);
+    }
+    Some(match entry {
+        entry if entry & TURNS != 0 => Access::Turning,
+        entry if entry & (WRITABLE | LATER) != 0 => Access::ReadWrite,
+        entry if entry & no_execute() != 0 => Access::ReadOnly,
+        _ => Access::Execute,
+    })
+}
+
+/// Gives `into` the private pages below the first `count` entries of table `phys`. `va` is the first
+/// address that the table covers.
 ///
 /// # Safety
 ///
-/// `phys` must be a user page table of `level` that does not change meanwhile.
+/// `phys` must be a user page table of `level` of a space that is not destroyed meanwhile, and nobody
+/// may use `into` yet.
 unsafe fn copy_table(
     phys: usize,
     into: Space,
@@ -533,64 +802,70 @@ unsafe fn copy_table(
     count: usize,
 ) -> Option<()> {
     if level == 0 {
-        // Nobody else knows the copy, so its tables need no lock.
+        // For each table anew, so that interrupts do not wait long.
+        let _guard = TABLES.lock();
         let copy = into.make_table(va)?;
-        // SAFETY: the caller makes sure of the first table; the other one is new.
-        return (0..count).try_for_each(|i| unsafe { copy_page(table(phys).add(i), copy.add(i)) });
+        return (0..count).try_for_each(|i| {
+            // SAFETY: the lock is held, `i` is below `ENTRIES`, and the tables are different ones.
+            let (from, to) = unsafe { (&mut *table(phys).add(i), &mut *copy.add(i)) };
+            *to = share_page(from)?;
+            Some(())
+        });
     }
     for i in 0..count {
-        // SAFETY: `i` is below `ENTRIES`.
-        let entry = unsafe { *table(phys).add(i) };
+        // SAFETY: `i` is below `ENTRIES`. Other threads may add a table, but never take one away.
+        let entry = unsafe { table(phys).add(i).read_volatile() };
         if entry != 0 {
             let va = va + (i << (12 + level * INDEX_BITS));
-            // SAFETY: a lower table of the same space, which does not change either.
+            // SAFETY: a lower table of the same space.
             unsafe { copy_table(frame_of(entry).as_usize(), into, level - 1, va, ENTRIES)? };
         }
     }
     Some(())
 }
 
-/// Copies one private page, or what stands in for it.
-///
+/// The entry for the same page in a new space. The caller holds [`TABLES`] and flushes the TLB.
+fn share_page(entry: &mut Entry) -> Option<Entry> {
+    if let Some(missing) = Missing::of(*entry) {
+        return missing.place().is_none_or(swap::share).then_some(*entry);
+    }
+    if *entry & PRESENT == 0 || *entry & SHARED != 0 {
+        return Some(0);
+    }
+    let frame = frame_of(*entry);
+    if pmm::share_frame(frame) {
+        if *entry & WRITABLE != 0 {
+            let later = if *entry & TURNS != 0 { 0 } else { LATER };
+            *entry = bits::set_writable(*entry, false) | later;
+        }
+        return Some(*entry);
+    }
+    let new = pmm::alloc_frame()?;
+    // SAFETY: both are whole frames; the new one belongs to nobody else yet.
+    unsafe { copy_frame(frame, new) };
+    if *entry & no_execute() == 0 {
+        code_written(phys_to_virt(new.as_usize()), PAGE_SIZE);
+    }
+    let base = *entry & !(ADDR_MASK | LATER);
+    let flags = match access_of(*entry) {
+        Some(Access::ReadWrite) => bits::set_writable(base, true),
+        _ => base,
+    };
+    Some(new.as_u64() as Entry | flags)
+}
+
 /// # Safety
 ///
-/// `from` must be an entry of a last-level table that only the swap file changes meanwhile, and
-/// `to` an entry of a space that nobody uses yet.
-unsafe fn copy_page(from: *const Entry, to: *mut Entry) -> Option<()> {
+/// Both must be frames that the kernel reaches, and nobody else may use `to`.
+unsafe fn copy_frame(from: PhysAddr, to: PhysAddr) {
     // SAFETY: the caller makes sure of both.
-    let entry = unsafe { from.read_volatile() };
-    if entry == 0 || entry & SHARED != 0 {
-        return Some(());
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            phys_to_virt(from.as_usize()) as *const u8,
+            phys_to_virt(to.as_usize()) as *mut u8,
+            PAGE_SIZE,
+        );
     }
-    if entry & PRESENT == 0 && entry & EMPTY != 0 {
-        // Programs reserve much more than they use, and only this one could fill the page.
-        // SAFETY: as above.
-        unsafe { *to = entry };
-        return Some(());
-    }
-    // The page may go to the swap file whenever this thread is not running, so nothing interrupts
-    // it from the look at the entry until the page is copied.
-    let flags = crate::arch::save_flags_disable_irqs();
-    // SAFETY: as above.
-    let entry = unsafe { from.read_volatile() };
-    let copied = match Missing::of(entry) {
-        Some(missing) => missing.place().is_none_or(swap::share).then_some(entry),
-        None => pmm::alloc_frame().map(|frame| {
-            let [old, new] = [frame_of(entry), frame].map(|frame| phys_to_virt(frame.as_usize()));
-            // SAFETY: both are whole frames; the new one belongs to nobody else yet.
-            unsafe {
-                core::ptr::copy_nonoverlapping(old as *const u8, new as *mut u8, PAGE_SIZE);
-            }
-            if entry & no_execute() == 0 {
-                code_written(new, PAGE_SIZE);
-            }
-            frame.as_u64() as Entry | entry & !ADDR_MASK
-        }),
-    };
-    crate::arch::restore_flags(flags);
-    // SAFETY: as above.
-    unsafe { *to = copied? };
-    Some(())
 }
 
 /// Counts the private pages below the first `count` entries of a table.

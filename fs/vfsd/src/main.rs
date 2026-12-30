@@ -7,37 +7,46 @@
 mod changes;
 mod counters;
 mod disk;
+mod growing;
+mod passwords;
 mod programs;
 mod usb;
+mod watches;
 
 use core::cell::RefCell;
 
 use changes::Changes;
 use disk::{BUFFER, RemoteDisk};
+use growing::Growing;
 use libdelta::delta_abi::{
-    FORMAT_GPT, FORMAT_MBR, IpcMessage, LOGIN_ALL_OUT, LOGIN_LOCK, MSG_VFS_ACCOUNT, MSG_VFS_ACK,
-    MSG_VFS_BATCH, MSG_VFS_CHANGES, MSG_VFS_CONSOLE, MSG_VFS_CREATE, MSG_VFS_EJECT, MSG_VFS_FORMAT,
-    MSG_VFS_LABEL, MSG_VFS_LINUX, MSG_VFS_LOGIN, MSG_VFS_MKDIR, MSG_VFS_READ_FILE, MSG_VFS_READDIR,
-    MSG_VFS_REMOVE, MSG_VFS_RENAME, MSG_VFS_STAT, MSG_VFS_STATFS, MSG_VFS_SYNC, MSG_VFS_WRITE_AT,
+    FORMAT_GPT, FORMAT_MBR, IpcMessage, LOGIN_ALL_OUT, LOGIN_CHECK, LOGIN_LOCK, MSG_VFS_ACCOUNT,
+    MSG_VFS_ACK, MSG_VFS_BATCH, MSG_VFS_CHANGES, MSG_VFS_CONSOLE, MSG_VFS_CREATE, MSG_VFS_EJECT,
+    MSG_VFS_FORMAT, MSG_VFS_LABEL, MSG_VFS_LINUX, MSG_VFS_LOGIN, MSG_VFS_MKDIR, MSG_VFS_MODIFY,
+    MSG_VFS_READ_FILE, MSG_VFS_READDIR, MSG_VFS_REMOVE, MSG_VFS_RENAME, MSG_VFS_SHORTEN,
+    MSG_VFS_STAT, MSG_VFS_STATFS, MSG_VFS_SYNC, MSG_VFS_WATCH, MSG_VFS_WRITE_AT,
     MSG_VFS_WRITE_FILE, SVC_BLK, SVC_SD, SVC_USB, SVC_VFS, VFS_LONG_PATH, VFS_PATH_IN_MEMORY,
-    VFS_WRITE_SOON, VfsPacket, VfsPartitionStat, errno, kernel_console as ask, pack_msg,
-    unpack_msg,
+    VFS_WATCHED, VFS_WRITE_SOON, VfsPacket, VfsPartitionStat, errno, kernel_console as ask,
+    pack_msg, unpack_msg,
 };
 use libdelta::{
     Result, Shm, port_create, port_recv, port_recv_timeout, port_reply, service_lookup,
     service_register, uptime_ms, vm_allocate, wait_for_service,
 };
+use passwords::{Known, Passwords};
 use usb::Usb;
-use vfs_core::accounts::{self, Access, Caller, Change, Guard};
+use vfs_core::accounts::{self, Access, Caller, Change, Guard, PASSWORD_MAX, Refusal, Salt};
 use vfs_core::deltafs::Waiting;
 use vfs_core::disk::{CACHE_BYTES, Cached, Error, LARGE_BYTES, MOST_LARGE};
 use vfs_core::proc::Reader;
 use vfs_core::table::Table;
+use vfs_core::watch::Watches;
 use vfs_core::{MAX_DISKS, PARTITION_FAT32, Vfs, linux};
 
 const PAGE: usize = 4096;
 /// How often the drives are asked for their disc.
 const DISC_CHECK_MS: u64 = 2000;
+/// Programs that watch files are told again after so long if `svc.pipe` had no time.
+const TELL_MS: usize = 10;
 /// Changes in `/user` are written after so long without another request...
 const IDLE_MS: usize = 200;
 /// ...and at the latest after this time.
@@ -91,7 +100,10 @@ fn serve() -> Result<()> {
     start_linux(&mut files);
     let mut usb = Usb::new(&buffer)?;
     let mut changes = Changes::new();
-    let mut guard = Guard::default();
+    let mut watched = Watches::new();
+    let mut growing = Growing::new();
+    let mut guards = Guards::default();
+    let mut passwords = Passwords::new(port);
     let mut next_disc_check = uptime_ms() + DISC_CHECK_MS;
 
     // When the first of the changes that wait was made.
@@ -100,15 +112,34 @@ fn serve() -> Result<()> {
     let mut lost = Ok(());
 
     loop {
-        let msg = match waits_since {
-            None => port_recv(port)?,
-            Some(_) => match port_recv_timeout(port, IDLE_MS) {
+        if let Some((user, path)) = growing.take_old(uptime_ms()) {
+            // Its program has ended without a word, or will just get new room.
+            files.select(user);
+            let _ = files.shorten(&path, u64::MAX);
+            if files.is_waiting() {
+                waits_since.get_or_insert(uptime_ms());
+            }
+        }
+        let limit = match waits_since {
+            Some(_) => Some(IDLE_MS),
+            None => growing.wait_ms(uptime_ms()),
+        };
+        let limit = match watches::tell(&mut watched) {
+            true => Some(limit.map_or(TELL_MS, |limit| limit.min(TELL_MS))),
+            false => limit,
+        };
+        // Requests go on when the hash of their password is known.
+        let (msg, mut known) = match (passwords.ready(), limit) {
+            (Some(ready), _) => ready,
+            (None, None) => (port_recv(port)?, Known::default()),
+            (None, Some(limit)) => match port_recv_timeout(port, limit) {
                 Err(errno::EAGAIN) => {
-                    lost = lost.and(files.sync());
-                    waits_since = None;
+                    if limit > TELL_MS && waits_since.take().is_some() {
+                        lost = lost.and(files.sync());
+                    }
                     continue;
                 }
-                msg => msg?,
+                msg => (msg?, Known::default()),
             },
         };
         let now = uptime_ms();
@@ -123,6 +154,9 @@ fn serve() -> Result<()> {
                 // The kernel says whose program asks; ended ones are nobody.
                 let user = libdelta::process_user(msg.sender_pid as usize).unwrap_or(u32::MAX);
                 let caller = files.caller(user);
+                if caller == Caller::System {
+                    passwords.remind(&mut known);
+                }
                 files.select(user);
                 files.set_reader(Reader {
                     pid: msg.sender_pid as u32,
@@ -132,8 +166,19 @@ fn serve() -> Result<()> {
                 let mut long = [0; VFS_LONG_PATH];
                 let copy = packet;
                 let path = path(&copy, buffer_id, &mut long);
-                let result = match permitted(&files, &caller, msg.tag, path) {
+                let allowed = permitted(&files, &caller, msg.tag, path);
+                let plan = match path {
+                    Ok(path) if allowed.is_ok() && is_change(msg.tag) => {
+                        watches::plan(&watched, &mut files, msg.tag, &copy, path)
+                    }
+                    _ => watches::Plan::Nothing,
+                };
+                let result = match allowed {
                     Err(code) => Err(code),
+                    Ok(()) if msg.tag == MSG_VFS_WATCH => path.and_then(|path| {
+                        let who = (user, msg.sender_pid);
+                        watches::answer(&mut watched, &mut files, &mut packet, path, who)
+                    }),
                     Ok(()) if msg.tag == MSG_VFS_EJECT => {
                         path.and_then(|path| match files.drive_of(path) {
                             Some(drive) => eject_disc(&mut files, drive),
@@ -150,11 +195,28 @@ fn serve() -> Result<()> {
                     Ok(()) if msg.tag == MSG_VFS_CONSOLE => {
                         let pid = msg.sender_pid as usize;
                         path.and_then(|name| {
-                            open_console(&mut files, &mut packet, name, &caller, &mut guard, pid)
+                            let guard = &mut guards.console;
+                            let known = &mut known;
+                            open_console(&mut files, &mut packet, name, &caller, guard, known, pid)
                         })
+                    }
+                    Ok(()) if msg.tag == MSG_VFS_ACCOUNT => path.and_then(|name| {
+                        let guard = &mut guards.change;
+                        change_account(&mut files, &packet, name, &caller, guard, &mut known)
+                    }),
+                    Ok(()) if msg.tag == MSG_VFS_LOGIN => {
+                        path.and_then(|name| log_in(&mut files, &mut packet, name, &mut known))
                     }
                     Ok(()) => path
                         .and_then(|path| handle(&mut files, msg.tag, &mut packet, path, &caller)),
+                };
+                // Nothing was done yet: the request comes again with the hash.
+                let result = match known.wants() {
+                    true => match passwords.compute(&msg, known, caller == Caller::System) {
+                        Ok(()) => continue,
+                        Err(code) => Err(code),
+                    },
+                    false => result,
                 };
                 let bytes = result.map_or(0, |()| packet.size.into());
                 counters::request(msg.sender_pid, msg.tag, bytes, before);
@@ -162,7 +224,12 @@ fn serve() -> Result<()> {
                     && result.is_ok()
                     && is_change(msg.tag)
                 {
+                    match msg.tag {
+                        MSG_VFS_MODIFY => growing.add(user, path, now),
+                        _ => growing.forget(user, path),
+                    }
                     changes.add(path.as_bytes(), msg.sender_pid);
+                    watches::done(&mut watched, &mut files, msg.tag, &copy, path, &plan);
                     if msg.tag == MSG_VFS_RENAME
                         && let Ok(target) = Shm::open(packet.shm_id as usize)
                     {
@@ -176,11 +243,23 @@ fn serve() -> Result<()> {
                 if changes && accounts && result.is_ok() {
                     files.read_accounts();
                 }
+                if let Ok(path) = path
+                    && result.is_ok()
+                    && matches!(
+                        msg.tag,
+                        MSG_VFS_STAT | MSG_VFS_READDIR | MSG_VFS_WRITE_FILE | MSG_VFS_CREATE
+                    )
+                    && watches::is_quiet(&watched, &files, path)
+                {
+                    packet.flags |= VFS_WATCHED;
+                }
                 packet.status = result.err().unwrap_or(0) as i32;
                 pack_msg(MSG_VFS_ACK, &packet)
             }
             _ => IpcMessage::new(MSG_VFS_ACK),
         };
+        // Before the answer, so that the counter is ready when the program looks at it again.
+        watches::tell(&mut watched);
         let _ = port_reply(&msg, &reply);
         if !files.is_waiting() {
             waits_since = None;
@@ -198,6 +277,8 @@ fn is_change(tag: u64) -> bool {
         MSG_VFS_WRITE_FILE
             | MSG_VFS_CREATE
             | MSG_VFS_WRITE_AT
+            | MSG_VFS_MODIFY
+            | MSG_VFS_SHORTEN
             | MSG_VFS_MKDIR
             | MSG_VFS_BATCH
             | MSG_VFS_REMOVE
@@ -245,6 +326,80 @@ fn removable_place(files: &Files, name: &str) -> Option<usize> {
     })
 }
 
+/// Wrong passwords of programs: for the kernel console, and for a new password.
+#[derive(Default)]
+struct Guards {
+    console: Guard,
+    change: Guard,
+}
+
+/// The passwords of a request, which others could change meanwhile.
+struct Secret {
+    bytes: [u8; 2 * PASSWORD_MAX + 1],
+    len: usize,
+}
+
+impl Secret {
+    fn read(packet: &VfsPacket) -> Result<Self> {
+        let len = packet.size as usize;
+        let mut bytes = [0; 2 * PASSWORD_MAX + 1];
+        let place = bytes.get_mut(..len).ok_or(errno::EINVAL)?;
+        if len > 0 {
+            let memory = Shm::open(packet.shm_id as usize)?;
+            place.copy_from_slice(memory.get(..len).ok_or(errno::EINVAL)?);
+        }
+        Ok(Self { bytes, len })
+    }
+
+    fn text(&self) -> Result<&str> {
+        core::str::from_utf8(&self.bytes[..self.len]).map_err(|_| errno::EINVAL)
+    }
+}
+
+fn log_in(files: &mut Files, packet: &mut VfsPacket, name: &str, known: &mut Known) -> Result<()> {
+    let secret = Secret::read(packet)?;
+    let mut slow = |salt: &Salt, password: &str| known.hash(salt, password);
+    match packet.offset {
+        LOGIN_LOCK if name.is_empty() => files.lock(),
+        LOGIN_ALL_OUT if name.is_empty() => files.log_out_all(),
+        LOGIN_CHECK => {
+            let answer = files.check_password(name, secret.text()?, &mut slow);
+            return answer.map(drop).map_err(Error::errno);
+        }
+        _ => files
+            .log_in(name, secret.text()?, &mut slow)
+            .map_err(Error::errno)?,
+    }
+    packet.offset = files.session_user().into();
+    Ok(())
+}
+
+fn change_account(
+    files: &mut Files,
+    packet: &VfsPacket,
+    name: &str,
+    caller: &Caller,
+    guard: &mut Guard,
+    known: &mut Known,
+) -> Result<()> {
+    let now = uptime_ms();
+    let secret = Secret::read(packet)?;
+    let change = Change::read(packet.offset, secret.text()?).ok_or(errno::EINVAL)?;
+    // Only for the own account the old password counts. Others must not start the counting anew.
+    let own = matches!(caller, Caller::Account(session) if session.name() == name);
+    let guesses = own && matches!(change, Change::Password { .. });
+    if guesses && guard.wait(now) > 0 {
+        return Err(errno::EAGAIN);
+    }
+    let seed = *known.seed.get_or_insert_with(seed);
+    let mut slow = |salt: &Salt, password: &str| known.hash(salt, password);
+    let answer = files.change_account(name, change, seed, &mut slow);
+    if guesses && matches!(answer, Ok(()) | Err(Error::Refused(Refusal::WrongPassword))) {
+        guard.tried(now, answer.is_ok());
+    }
+    answer.map_err(Error::errno)
+}
+
 /// Lets the program `pid` use the kernel console if it knows the password of the head
 /// administrator.
 fn open_console(
@@ -253,6 +408,7 @@ fn open_console(
     name: &str,
     caller: &Caller,
     guard: &mut Guard,
+    known: &mut Known,
     pid: usize,
 ) -> Result<()> {
     let now = uptime_ms();
@@ -260,16 +416,11 @@ fn open_console(
     if packet.offset > 0 && !name.is_empty() {
         return Err(errno::EAGAIN);
     }
-    let size = packet.size as usize;
-    let memory = match size {
-        0 => None,
-        _ => Some(Shm::open(packet.shm_id as usize)?),
-    };
-    let password = memory.as_deref().unwrap_or(&[]);
-    let password = password.get(..size).ok_or(errno::EINVAL)?;
-    let password = core::str::from_utf8(password).map_err(|_| errno::EINVAL)?;
-    let answer = files.check_console(*caller == Caller::System, name, password);
-    if !name.is_empty() {
+    let secret = Secret::read(packet)?;
+    let mut slow = |salt: &Salt, password: &str| known.hash(salt, password);
+    let system = *caller == Caller::System;
+    let answer = files.check_console(system, name, secret.text()?, &mut slow);
+    if !name.is_empty() && !known.wants() {
         guard.tried(now, answer.is_ok());
     }
     answer?;
@@ -380,6 +531,9 @@ fn permitted(files: &Files, caller: &Caller, tag: u64, path: Result<&str>) -> Re
                 _ => Err(errno::EPERM),
             };
         }
+        // Except for new paths, only its own list.
+        MSG_VFS_WATCH if *caller != Caller::Nobody && path == Ok("") => return Ok(()),
+        MSG_VFS_WATCH => Access::Read,
         MSG_VFS_LOGIN | MSG_VFS_CHANGES if *caller == Caller::System => return Ok(()),
         MSG_VFS_ACCOUNT | MSG_VFS_CONSOLE if *caller != Caller::Nobody => return Ok(()),
         MSG_VFS_LOGIN | MSG_VFS_CHANGES | MSG_VFS_ACCOUNT | MSG_VFS_CONSOLE => {
@@ -412,6 +566,7 @@ fn handle(
         MSG_VFS_STAT => {
             let entry = files.stat(path).map_err(Error::errno)?;
             packet.size = u32::try_from(entry.size).unwrap_or(u32::MAX);
+            packet.shm_id = entry.size;
             packet.is_dir = entry.is_dir.into();
             packet.offset = files.owner(path).into();
         }
@@ -441,6 +596,14 @@ fn handle(
             }
             .map_err(Error::errno)?;
         }
+        MSG_VFS_MODIFY => {
+            let memory = memory()?;
+            let data = memory.get(..size).ok_or(errno::EINVAL)?;
+            files
+                .modify(path, packet.offset, data)
+                .map_err(Error::errno)?;
+        }
+        MSG_VFS_SHORTEN => files.shorten(path, packet.offset).map_err(Error::errno)?,
         MSG_VFS_LABEL => {
             let memory = if size > 0 { Some(memory()?) } else { None };
             let label = text(memory.as_deref().unwrap_or(&[]), size)?;
@@ -475,28 +638,6 @@ fn handle(
                 Some(table) => files.format_disk(path, table, kind, label, uptime_ms()),
             }
             .map_err(Error::errno)?
-        }
-        MSG_VFS_LOGIN => {
-            let memory = if size > 0 { Some(memory()?) } else { None };
-            let password = memory.as_deref().unwrap_or(&[]);
-            let password = password.get(..size).ok_or(errno::EINVAL)?;
-            let password = core::str::from_utf8(password).map_err(|_| errno::EINVAL)?;
-            match packet.offset {
-                LOGIN_LOCK if path.is_empty() => files.lock(),
-                LOGIN_ALL_OUT if path.is_empty() => files.log_out_all(),
-                _ => files.log_in(path, password).map_err(Error::errno)?,
-            }
-            packet.offset = files.session_user().into();
-        }
-        MSG_VFS_ACCOUNT => {
-            let memory = if size > 0 { Some(memory()?) } else { None };
-            let secret = memory.as_deref().unwrap_or(&[]);
-            let secret = secret.get(..size).ok_or(errno::EINVAL)?;
-            let secret = core::str::from_utf8(secret).map_err(|_| errno::EINVAL)?;
-            let change = Change::read(packet.offset, secret).ok_or(errno::EINVAL)?;
-            files
-                .change_account(path, change, seed())
-                .map_err(Error::errno)?;
         }
         MSG_VFS_BATCH => {
             let memory = memory()?;

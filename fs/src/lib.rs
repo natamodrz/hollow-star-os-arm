@@ -9,6 +9,7 @@ pub mod audio;
 pub mod batch;
 pub mod deltafs;
 pub mod disk;
+pub mod drivers;
 pub mod ext2;
 pub mod fat32;
 pub mod install;
@@ -18,7 +19,9 @@ pub mod package;
 pub mod proc;
 pub mod releases;
 pub mod sha256;
+mod soon;
 pub mod table;
+pub mod watch;
 
 use core::fmt::{self, Write};
 
@@ -26,7 +29,7 @@ use delta_abi::VfsPartitionStat;
 
 use audio::AudioCd;
 
-use accounts::{Caller, Change, Names, Refusal, Session};
+use accounts::{Account, Caller, Change, Names, Refusal, Session, Slow};
 
 use batch::{Batch, Step};
 use deltafs::{DeltaFs, Grouped, ROLE_DATA, ROLE_SYSTEM, ROLE_USER, Waiting};
@@ -35,11 +38,17 @@ use ext2::Ext2;
 use fat32::Fat32;
 use iso9660::Iso9660;
 
+const USER: &str = "user/";
+/// Room for [`Vfs::whole_path`].
+pub const WHOLE_PATH: usize = USER.len() + accounts::PLACE_BYTES;
+
 pub const MAX_DISKS: usize = 4;
 /// Disks that can be plugged in later. Their numbers follow those of the others.
 pub const MAX_REMOVABLE: usize = 3;
 const ALL_DISKS: usize = MAX_DISKS + MAX_REMOVABLE;
 pub const MAX_MOUNTS: usize = 12;
+/// Maximum partitions read from a single disk (4 on MBR, up to 16 on GPT dual-boot disks).
+pub const MAX_PARTITIONS: usize = 16;
 
 pub const PARTITION_FAT32: u8 = 0x0C;
 pub const PARTITION_DELTAFS: u8 = 0xDF;
@@ -103,6 +112,20 @@ pub trait FileSystem {
         _offset: u64,
         _data: &[u8],
     ) -> Result<()> {
+        Err(Error::ReadOnly)
+    }
+
+    /// Writes `data` into a file from any byte `offset` on, which is at most its size. The file
+    /// grows if `data` ends behind it, and may then have more room than it needs until
+    /// [`shorten`]. Does not wait until the data survives a power failure.
+    ///
+    /// [`shorten`]: FileSystem::shorten
+    fn modify(&mut self, _: &mut dyn Disk, _path: &str, _offset: u64, _data: &[u8]) -> Result<()> {
+        Err(Error::ReadOnly)
+    }
+
+    /// Cuts a file off behind `size` bytes. A shorter one stays as it is.
+    fn shorten(&mut self, _: &mut dyn Disk, _path: &str, _size: u64) -> Result<()> {
         Err(Error::ReadOnly)
     }
 
@@ -221,6 +244,8 @@ struct Mount {
     fs: AnyFs,
 }
 
+/// More than `/user/accounts` can have.
+const ACCOUNTS_MAX: usize = 4096;
 /// User number of the first login; those below are free for the system.
 pub const FIRST_USER: u32 = 1000;
 
@@ -271,7 +296,11 @@ impl<D: Disk> Vfs<D> {
             // A disc has partitions inside it for booting. Other disks are a disc image only
             // without partitions: a disk that once held one may still have its descriptors.
             let disc = disk.is_disc();
-            let list = if disc { [None; 4] } else { partitions(disk) };
+            let list = if disc {
+                [None; MAX_PARTITIONS]
+            } else {
+                partitions(disk)
+            };
             let whole = [Some((PARTITION_ISO9660, 0, disk.sectors()))];
             let mut found = false;
             for (kind, start, sectors) in list.into_iter().chain(whole).flatten() {
@@ -625,10 +654,37 @@ impl<D: Disk> Vfs<D> {
 
     /// Reads the accounts again, after `/user/accounts` may have changed.
     pub fn read_accounts(&mut self) {
-        let mut text = [0; 4096];
+        let mut text = [0; ACCOUNTS_MAX];
         let len = self.read(accounts::FILE, 0, &mut text).unwrap_or(0);
         let text = core::str::from_utf8(&text[..len.min(text.len())]).unwrap_or("");
         self.names = Names::read(text);
+    }
+
+    /// Whether `password` belongs to the account `name`: `Denied` if not. An old hash of it is
+    /// replaced with a new one. Returns whether the account is an administrator.
+    pub fn check_password(&mut self, name: &str, password: &str, slow: Slow) -> Result<bool> {
+        let mut text = [0; ACCOUNTS_MAX];
+        let len = self.read(accounts::FILE, 0, &mut text)?;
+        let text = core::str::from_utf8(&text[..len.min(text.len())]).unwrap_or("");
+        self.names = Names::read(text);
+        let account = accounts::find(text, name).ok_or(Error::NotFound)?;
+        if !account.check(password, slow).ok_or(Error::Later)? {
+            return Err(Error::Denied);
+        }
+        self.renew(text, &account, password, slow)?;
+        Ok(account.admin)
+    }
+
+    /// Replaces an old hash of the right `password` in the file `text`.
+    fn renew(&mut self, text: &str, account: &Account, password: &str, slow: Slow) -> Result<()> {
+        if account.is_old() {
+            let line = account.renewed(password, slow).ok_or(Error::Later)?;
+            let mut new = [0; ACCOUNTS_MAX];
+            let len = accounts::change(text, account.name, Some(&line), &mut new);
+            // The old one still works if this disk cannot be written.
+            let _ = self.write(accounts::FILE, &new[..len]);
+        }
+        Ok(())
     }
 
     /// Chooses the account whose folder `/user` is for the next requests: the one of the
@@ -666,24 +722,17 @@ impl<D: Disk> Vfs<D> {
 
     /// Logs in to the account `name`, whose folder then is `/user`, or goes back to it if it is
     /// still logged in. An empty name logs out.
-    pub fn log_in(&mut self, name: &str, password: &str) -> Result<()> {
+    pub fn log_in(&mut self, name: &str, password: &str, slow: Slow) -> Result<()> {
         if name.is_empty() {
             self.log_out();
             return Ok(());
         }
-        let mut text = [0; 4096];
-        let len = self.read(accounts::FILE, 0, &mut text)?;
-        let text = core::str::from_utf8(&text[..len.min(text.len())]).unwrap_or("");
-        self.names = Names::read(text);
-        let account = accounts::find(text, name).ok_or(Error::NotFound)?;
-        if !account.check(password) {
-            return Err(Error::Denied);
-        }
+        let admin = self.check_password(name, password, slow)?;
         let folder = self.stat_raw(name);
         if !folder.is_ok_and(|entry| entry.is_dir) {
             return Err(Error::NotFound);
         }
-        let session = Session::new(name, account.admin).ok_or(Error::NotFound)?;
+        let session = Session::new(name, admin).ok_or(Error::NotFound)?;
         let mut logins = self.logins.iter_mut().flatten();
         let user = match logins.find(|login| login.0.name() == name) {
             Some(login) => {
@@ -709,15 +758,21 @@ impl<D: Disk> Vfs<D> {
         system: bool,
         name: &str,
         password: &str,
+        slow: Slow,
     ) -> core::result::Result<(), isize> {
-        let mut text = [0; 4096];
+        let mut text = [0; ACCOUNTS_MAX];
         let len = match self.read(accounts::FILE, 0, &mut text) {
             Err(Error::NotFound) => 0,
             other => other.map_err(Error::errno)?,
         };
         let text = str::from_utf8(&text[..len.min(text.len())]).map_err(|_| -13_isize)?;
-        accounts::opens_console(text, system, name, password)
-            .map_err(accounts::ConsoleRefusal::errno)
+        accounts::opens_console(text, system, name, password, slow)
+            .map_err(accounts::ConsoleRefusal::errno)?;
+        match accounts::find(text, name) {
+            Some(account) => self.renew(text, &account, password, slow),
+            None => Ok(()),
+        }
+        .map_err(Error::errno)
     }
 
     pub fn session(&self) -> Option<&Session> {
@@ -737,6 +792,11 @@ impl<D: Disk> Vfs<D> {
             Some(login) => Caller::Account(login.0),
             None => Caller::Nobody,
         }
+    }
+
+    /// The account of [`Self::select`].
+    pub fn user(&self) -> u32 {
+        self.user
     }
 
     pub fn names(&self) -> &Names {
@@ -787,7 +847,10 @@ impl<D: Disk> Vfs<D> {
             }
             Some("proc") => {
                 let _ = write!(text, "[PROC] version\n[PROC] mounts\n[PROC] disks\n");
-                let _ = write!(text, "[PROC] session\n[PROC] logins\n[PROC] users\n");
+                let _ = write!(
+                    text,
+                    "[PROC] session\n[PROC] logins\n[PROC] users\n[PROC] accounts\n"
+                );
                 if let Some(kernel) = self.kernel {
                     proc::list(kernel, "", self.reader, &mut text)?;
                 }
@@ -814,7 +877,7 @@ impl<D: Disk> Vfs<D> {
                 let names = self.names;
                 let visible = |name: &&str| session.admin || *name == session.name();
                 let accounts = names.iter().filter(visible);
-                for name in accounts.chain(accounts::SHARED) {
+                for name in accounts.chain(accounts::shared()) {
                     let mut path = [0; 6 + accounts::NAME_MAX];
                     path[..6].copy_from_slice(b"/user/");
                     path[6..6 + name.len()].copy_from_slice(name.as_bytes());
@@ -861,6 +924,14 @@ impl<D: Disk> Vfs<D> {
         })
     }
 
+    pub fn modify(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<()> {
+        self.on(path, |fs, disk, path| fs.modify(disk, path, offset, data))
+    }
+
+    pub fn shorten(&mut self, path: &str, size: u64) -> Result<()> {
+        self.on(path, |fs, disk, path| fs.shorten(disk, path, size))
+    }
+
     pub fn make_dir(&mut self, path: &str) -> Result<()> {
         self.on(path, |fs, disk, path| fs.make_dir(disk, path))
     }
@@ -876,15 +947,43 @@ impl<D: Disk> Vfs<D> {
         data: &[u8],
         allowed: &dyn Fn(&str, bool) -> bool,
     ) -> Result<()> {
+        let batch = self.steps(path, data, allowed);
+        self.on(path, |fs, disk, _| fs.batch(disk, &batch))
+    }
+
+    /// The steps of a [`Self::batch`].
+    pub fn steps<'a>(
+        &self,
+        path: &'a str,
+        data: &'a [u8],
+        allowed: &'a dyn Fn(&str, bool) -> bool,
+    ) -> Batch<'a> {
         let mount = path.trim_start_matches('/').split('/').next();
-        let batch = Batch {
+        Batch {
             data,
             mount: mount.unwrap_or(""),
             session: self.session,
             names: self.names,
             allowed,
+        }
+    }
+
+    /// The one name of `path` for all accounts, without `/` at its ends.
+    pub fn whole_path<'a>(&self, path: &'a str, buffer: &'a mut [u8; WHOLE_PATH]) -> &'a str {
+        let path = path.trim_matches('/');
+        let rest = match path.strip_prefix("user") {
+            Some("") => "",
+            Some(rest) if rest.starts_with('/') => &rest[1..],
+            _ => return path,
         };
-        self.on(path, |fs, disk, _| fs.batch(disk, &batch))
+        let mut place = [0; accounts::PLACE_BYTES];
+        let place = accounts::place(self.session.as_ref(), &self.names, rest, &mut place);
+        let len = USER.len() + place.len();
+        buffer[..USER.len()].copy_from_slice(USER.as_bytes());
+        buffer[USER.len()..len].copy_from_slice(place.as_bytes());
+        core::str::from_utf8(&buffer[..len])
+            .unwrap_or(path)
+            .trim_end_matches('/')
     }
 
     /// Moves a file or directory to a free path on the same partition.
@@ -912,16 +1011,23 @@ impl<D: Disk> Vfs<D> {
     /// Makes `change` to the account `name` for the one logged in, with its folder: a new account
     /// gets `config` with the settings of the one who made it and an empty `desktop`; the folder
     /// of a removed one goes to `/user/trash` of the one who removed it.
-    pub fn change_account(&mut self, name: &str, change: Change, seed: u64) -> Result<()> {
-        let mut text = [0; 4096];
+    pub fn change_account(
+        &mut self,
+        name: &str,
+        change: Change,
+        seed: u64,
+        slow: Slow,
+    ) -> Result<()> {
+        let mut text = [0; ACCOUNTS_MAX];
         let len = match self.read(accounts::FILE, 0, &mut text) {
             Err(Error::NotFound) => 0,
             other => other?,
         };
         let old = str::from_utf8(&text[..len.min(text.len())]).map_err(|_| Error::Damaged)?;
-        let mut new = [0; 4096];
-        let len = accounts::apply(old, self.session.as_ref(), name, change, seed, &mut new)
-            .map_err(Error::Refused)?;
+        let mut new = [0; ACCOUNTS_MAX];
+        let me = self.session.as_ref();
+        let len =
+            accounts::apply(old, me, name, change, seed, &mut new, slow).map_err(Error::Refused)?;
         let mut logins = self.logins.iter_mut().flatten();
         let login = logins.find(|login| login.0.name() == name);
         match (change, login) {
@@ -1065,6 +1171,23 @@ impl<D: Disk> Vfs<D> {
                     let _ = writeln!(text, "{user}");
                 }
             }
+            // All accounts without what is needed to guess passwords (see `accounts::LIST`).
+            "proc/accounts" => {
+                let mut file = [0; ACCOUNTS_MAX];
+                let len = match self.read(accounts::FILE, 0, &mut file) {
+                    Err(Error::NotFound) => 0,
+                    other => other?,
+                };
+                let lines = file[..len.min(file.len())].split(|b| *b == b'\n');
+                for line in lines.filter(|line| !line.trim_ascii().is_empty()) {
+                    let account = str::from_utf8(line).ok().and_then(Account::parse);
+                    let _ = match account {
+                        Some(account) => writeln!(text, "{}", account.public().as_str()),
+                        // Nobody may think that there are no accounts.
+                        None => writeln!(text, "?"),
+                    };
+                }
+            }
             "proc/mounts" => {
                 for mount in self.mounts.iter_mut().flatten() {
                     let (name, disk) = (mount.name, mount.disk);
@@ -1121,30 +1244,37 @@ fn virtual_path(path: &str) -> Option<&str> {
     matches!(first, "" | "dev" | "proc").then_some(path)
 }
 
-/// Type, start and size of the primary partitions, or of the first usual ones of a GPT.
-pub fn partitions(disk: &mut dyn Disk) -> [Option<(u8, u64, u64)>; 4] {
+/// Type, start and size of the primary partitions (MBR) or up to [`MAX_PARTITIONS`] recognized
+/// partitions of a GPT disk (including EFI System Partitions for dual-boot).
+pub fn partitions(disk: &mut dyn Disk) -> [Option<(u8, u64, u64)>; MAX_PARTITIONS] {
     const PROTECTS_GPT: u8 = 0xEE;
     let mut sector = [0; SECTOR];
     if disk.read(0, &mut sector).is_err() || u16_at(&sector, 510) != 0xAA55 {
-        return [None; 4];
+        return [None; MAX_PARTITIONS];
     }
     if (0..4).any(|i| sector[450 + i * 16] == PROTECTS_GPT) {
         return gpt_partitions(disk);
     }
-    core::array::from_fn(|i| {
+    let mut found = [None; MAX_PARTITIONS];
+    for (i, slot) in found.iter_mut().take(4).enumerate() {
         let entry = &sector[446 + i * 16..][..16];
         let (start, sectors) = (u32_at(entry, 8).into(), u32_at(entry, 12).into());
         let valid = start > 0 && sectors > 0 && start + sectors <= disk.sectors();
-        valid.then_some((entry[4], start, sectors))
-    })
+        *slot = valid.then_some((entry[4], start, sectors));
+    }
+    found
 }
 
-fn gpt_partitions(disk: &mut dyn Disk) -> [Option<(u8, u64, u64)>; 4] {
-    // Beginning of their identifiers. Data can also be exFAT or NTFS, which do not open.
+fn gpt_partitions(disk: &mut dyn Disk) -> [Option<(u8, u64, u64)>; MAX_PARTITIONS] {
+    // Beginning of GPT partition type GUIDs (little-endian).
+    // EFI System Partition: C12A7328-F81F-11D2-BA4B-00A0C93EC93B (FAT32 /boot in dual-boot).
+    const EFI: [u8; 8] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11];
+    // Microsoft Basic Data: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 (FAT32, NTFS, exFAT).
     const DATA: [u8; 8] = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44];
+    // Linux filesystem data: 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
     const LINUX: [u8; 8] = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47];
     const ENTRY: usize = 128;
-    let mut found = [None; 4];
+    let mut found = [None; MAX_PARTITIONS];
     let mut sector = [0; SECTOR];
     if disk.read(1, &mut sector).is_err() || !sector.starts_with(b"EFI PART") {
         return found;
@@ -1166,7 +1296,7 @@ fn gpt_partitions(disk: &mut dyn Disk) -> [Option<(u8, u64, u64)>; 4] {
         }
         for entry in sector.as_chunks::<ENTRY>().0 {
             let kind = match entry {
-                _ if entry.starts_with(&DATA) => PARTITION_FAT32,
+                _ if entry.starts_with(&EFI) || entry.starts_with(&DATA) => PARTITION_FAT32,
                 _ if entry.starts_with(&table::GPT_DELTAFS) => PARTITION_DELTAFS,
                 _ if entry.starts_with(&LINUX) => PARTITION_LINUX,
                 _ => continue,

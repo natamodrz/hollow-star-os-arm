@@ -16,7 +16,11 @@ wayland /system/bin/wayland
 pty /system/bin/pty
 sudo /system/bin/sudo
 guard /system/bin/guard
+app-icons /system/bin/app-icons
 hspkg /system/bin/hspkg
+drivers /system/apps/Drivers.hsapp/exec
+drivers-command /system/bin/drivers
+update-command /system/bin/update
 snake /system/apps/Snake.hsapp/exec
 bounce /system/apps/Bounce.hsapp/exec
 demo3d /system/apps/Demo3D.hsapp/exec
@@ -24,6 +28,7 @@ tray-clock /system/tray/tray-clock
 tray-battery /system/tray/tray-battery
 tray-network /system/tray/tray-network
 tray-volume /system/tray/tray-volume
+tray-brightness /system/tray/tray-brightness
 tray-eject /system/tray/tray-eject
 tray-gamemode /system/tray/tray-gamemode
 tray-update /system/tray/tray-update
